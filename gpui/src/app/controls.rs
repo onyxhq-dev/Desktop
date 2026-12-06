@@ -985,6 +985,9 @@ impl AppView {
             DeviceTab::Lighting if !r.tabs.keyboard_lighting.is_empty() => Some(&r.tabs.keyboard_lighting),
             _ => None,
         };
+        if r.tabs.controller && self.devices.tab == DeviceTab::Advanced {
+            col = col.child(self.render_controller_live(cx));
+        }
         // The magnetic buttons lead the Buttons tab.
         let magnetic = r.tabs.magnetic.as_ref().filter(|_| self.devices.tab == DeviceTab::Buttons);
         if let Some(magnetic) = magnetic {

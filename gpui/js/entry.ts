@@ -23,6 +23,7 @@ import { LOGITECH_COMMANDS, commandFor } from "./lib/logitech-commands";
 import { applyGameProfile } from "./lib/game-profiles";
 import { describeControls, setPrefs, writeControl, writeLighting } from "./controls";
 import { connectToInterface, listCandidateInterfaces, type CandidateInterface } from "./native-hid/scan";
+import { connectController, controllerInput, isController, listControllers, writeController } from "./controllers";
 
 let lastList = new Map<string, CandidateInterface>();
 const lastStatus = new Map<string, any>();
@@ -63,6 +64,11 @@ async function resolveCandidate(key: string): Promise<CandidateInterface> {
         return [];
       });
       candidates.push(...(keyboards as any[]));
+      const controllers = await listControllers().catch((error) => {
+        console.error("listing controllers failed:", String(error));
+        return [];
+      });
+      candidates.push(...(controllers as any[]));
     }
     candidates.push(...(mockCandidates(mockWanted()) as any[]));
     lastList = new Map(candidates.map((candidate) => [candidate.info.key, candidate]));
@@ -131,9 +137,15 @@ async function resolveCandidate(key: string): Promise<CandidateInterface> {
     if (isMockKey(key)) return JSON.stringify(mockKeyboardOp(action, args, key));
     return JSON.stringify(await keyboardOp(candidate.info, action, args));
   },
+  async controllerInput(key: string): Promise<string> {
+    const candidate = await resolveCandidate(key);
+    if (!isController(candidate)) return "null";
+    return JSON.stringify(await controllerInput(candidate.info));
+  },
   async connect(key: string): Promise<string> {
     await travel.stop(key);
     const candidate = await resolveCandidate(key);
+    if (isController(candidate)) return JSON.stringify(await connectController(candidate.info));
     const mock = isMockKey(key);
     if ((candidate as any).kind === "keyboard") {
       if (!mock) return JSON.stringify(await connectKeyboard(candidate.info));
@@ -337,6 +349,7 @@ async function resolveCandidate(key: string): Promise<CandidateInterface> {
       value: any;
     };
     const candidate = await resolveCandidate(key);
+    if (isController(candidate)) return JSON.stringify(await writeController(candidate.info, action, value));
     await travel.stop(key);
     if ((candidate as any).kind === "keyboard") {
       if (key === "mock:mchose") return JSON.stringify(mockMchoseWrite(action, value));

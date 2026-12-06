@@ -451,6 +451,8 @@ pub struct Tabs {
     pub magnetic: Option<MagneticPanel>,
     #[serde(rename = "hitsTravel", default)]
     pub hits_travel: Option<HitsTravel>,
+    #[serde(default)]
+    pub controller: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -622,6 +624,10 @@ impl HidService {
 
     pub fn stop_button_depth(&self) {
         drop(self.call("stopButtonDepth", None, |_| Ok(())));
+    }
+
+    pub fn controller_input(&self, key: &str) -> oneshot::Receiver<Result<Value, String>> {
+        self.call("controllerInput", Some(key.to_string()), |json| serde_json::from_str(&json).map_err(|e| e.to_string()))
     }
 
     /// The Logitech mouse's stored (onboard) profiles. Read on demand - a full
@@ -1088,6 +1094,11 @@ fn dispatch(
                 opt("preferredUsagePage"),
                 opt("preferredUsage"),
             )?;
+            Ok(String::new())
+        }
+        "hid_forget" => {
+            let (v, p) = ids()?;
+            core::hid_forget(registry, v, p);
             Ok(String::new())
         }
         "hid_close" => {

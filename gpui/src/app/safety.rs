@@ -93,11 +93,19 @@ impl AppView {
 
     /// Confirms a write, with a chime if wanted. Quiet while more are waiting,
     /// so a run of edits is confirmed once.
+    pub(super) fn device_noun(&self) -> &'static str {
+        match self.devices.tiles.get(self.devices.selected) {
+            Some(t) if matches!(&t.status, TileStatus::Connected(r) if r.tabs.controller) => "controller",
+            Some(t) if t.keyboard => "keyboard",
+            _ => "mouse",
+        }
+    }
+
     pub(super) fn saved(&mut self, what: &str, cx: &mut Context<Self>) {
         if !self.devices.queued.is_empty() {
             return;
         }
-        self.show_toast(format!("{what} saved to your mouse."), false, cx);
+        self.show_toast(format!("{what} saved to your {}.", self.device_noun()), false, cx);
         if self.settings.save_sound {
             crate::audio::play(crate::audio::Chime::Success);
         }
@@ -228,9 +236,10 @@ impl AppView {
                         crate::logging::log(&format!("[device] could not read back after a write: {error}"));
                         // A failed write already says why; do not replace that.
                         if !expected.is_empty() && v.devices.write_error.is_none() {
-                            v.devices.write_error = Some(
-                                "Saved, but the mouse couldn't be read back, so this page may be out of date.".into(),
-                            );
+                            v.devices.write_error = Some(format!(
+                                "Saved, but the {} couldn't be read back, so this page may be out of date.",
+                                v.device_noun()
+                            ));
                         }
                     }
                 }

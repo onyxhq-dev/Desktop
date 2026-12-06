@@ -55,6 +55,13 @@ impl AppView {
     /// where the art should dominate.
     pub(super) fn device_art(&self, tile: &Tile, side: f32, zoom: f32) -> Div {
         let frame = div().relative().flex_none().w(px(side)).h(px(side)).overflow_hidden();
+        if matches!(&tile.status, TileStatus::Connected(r) if r.tabs.controller) {
+            static CONTROLLER: std::sync::LazyLock<std::sync::Arc<Image>> = std::sync::LazyLock::new(|| {
+                let bytes = include_bytes!("../../assets/unknown-controller.png");
+                std::sync::Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()))
+            });
+            return frame.child(img(CONTROLLER.clone()).size_full().object_fit(ObjectFit::Contain));
+        }
         if tile.keyboard && tile.art.is_none() {
             static PICTURE: std::sync::LazyLock<std::sync::Arc<Image>> = std::sync::LazyLock::new(|| {
                 let bytes = include_bytes!("../../assets/unknown-keyboard.png");

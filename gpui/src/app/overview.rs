@@ -200,7 +200,11 @@ impl AppView {
                     TileStatus::Failed(_) => ("Couldn't connect - click to retry".to_string(), cx.theme().danger),
                     TileStatus::Connected(_) => ("Connected".to_string(), muted),
                 };
-                let kind_label = if t.keyboard { "Keyboard" } else { "Mouse" };
+                let kind_label = match &t.status {
+                    TileStatus::Connected(r) if r.tabs.controller => "Controller",
+                    _ if t.keyboard => "Keyboard",
+                    _ => "Mouse",
+                };
                 let subtitle = if t.display_brand.trim().is_empty() {
                     kind_label.to_string()
                 } else {

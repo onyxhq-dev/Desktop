@@ -1514,6 +1514,10 @@ pub fn hid_close(
     Ok(())
 }
 
+pub fn hid_forget(registry: &HidRegistry, vendor_id: u16, product_id: u16) {
+    drop_group(registry, vendor_id, product_id);
+}
+
 pub fn hid_send_report(
     registry: &HidRegistry,
     vendor_id: u16,
