@@ -868,8 +868,9 @@ impl AppView {
             .devices
             .tiles
             .iter()
-            .map(|t| match &t.status {
-                TileStatus::Connected(r) => (t.key.as_str(), true, r.battery.is_some()),
+            .enumerate()
+            .map(|(i, t)| match &t.status {
+                TileStatus::Connected(r) if !self.hidden_twin(i) => (t.key.as_str(), true, r.battery.is_some()),
                 _ => (t.key.as_str(), false, false),
             })
             .collect();
