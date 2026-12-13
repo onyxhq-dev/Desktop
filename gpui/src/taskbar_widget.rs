@@ -72,14 +72,14 @@ fn layout(widths: &[(i32, i32, i32)], dpi: u32) -> (Vec<[i32; 3]>, i32) {
     (slots, x - between + pad)
 }
 
-fn place(taskbar: Rect, notify: Rect, monitor: Rect, width: i32) -> Option<Rect> {
+fn place(taskbar: Rect, buttons: Rect, notify: Rect, monitor: Rect, width: i32) -> Option<Rect> {
     let height = taskbar.bottom - taskbar.top;
     let at_bottom = taskbar.bottom == monitor.bottom
         && height > 0
         && height * 2 < monitor.bottom - monitor.top
         && taskbar.right - taskbar.left > height;
     let left = notify.left - width;
-    let fits = notify.left <= taskbar.right && left >= taskbar.left && width > 0;
+    let fits = notify.left <= taskbar.right && left >= taskbar.left.max(buttons.right) && width > 0;
     (at_bottom && fits).then_some(Rect { left, top: taskbar.top, right: notify.left, bottom: taskbar.bottom })
 }
 
@@ -132,6 +132,9 @@ mod imp {
             unsafe { PostMessageW(shared.hwnd as HWND, WM_REFRESH, 0, 0) };
         } else if !shared.running && !shared.readings.is_empty() {
             shared.running = std::thread::Builder::new().name("taskbar-widget".into()).spawn(run).is_ok();
+            if !shared.running {
+                shared.readings.clear();
+            }
         }
     }
 
@@ -162,12 +165,14 @@ mod imp {
                 null(),
             );
             if hwnd.is_null() {
-                lock().running = false;
+                let mut shared = lock();
+                shared.running = false;
+                shared.readings.clear();
                 return;
             }
             lock().hwnd = hwnd as usize;
             WINDOW.with(|w| w.set(hwnd as usize));
-            SetTimer(hwnd, TICK, 1000, None);
+            SetTimer(hwnd, TICK, 250, None);
             let hook = SetWinEventHook(
                 EVENT_SYSTEM_FOREGROUND,
                 EVENT_SYSTEM_FOREGROUND,
@@ -248,7 +253,7 @@ mod imp {
         }
     }
 
-    unsafe fn geometry() -> Option<(HWND, Rect, Rect, Rect)> {
+    unsafe fn geometry() -> Option<(HWND, Rect, Rect, Rect, Rect)> {
         let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
         if taskbar.is_null() || IsWindowVisible(taskbar) == 0 {
             return None;
@@ -271,7 +276,10 @@ mod imp {
         {
             return None;
         }
-        Some((taskbar, rect_of(taskbar)?, rect_of(notify)?, monitor))
+        let bar = rect_of(taskbar)?;
+        let rebar = FindWindowExW(taskbar, null_mut(), wide("ReBarWindow32").as_ptr(), null());
+        let buttons = if rebar.is_null() { None } else { rect_of(rebar) }.unwrap_or(Rect { right: bar.left, ..bar });
+        Some((taskbar, bar, buttons, rect_of(notify)?, monitor))
     }
 
     unsafe fn font(height: i32, face: &str) -> HFONT {
@@ -300,7 +308,7 @@ mod imp {
     }
 
     unsafe fn draw(hwnd: HWND, readings: &[Reading]) -> bool {
-        let Some((taskbar, bar, notify, monitor)) = geometry() else { return false };
+        let Some((taskbar, bar, buttons, notify, monitor)) = geometry() else { return false };
         let dpi = GetDpiForWindow(taskbar).max(96);
         let light = crate::tray::light_taskbar();
         let screen = GetDC(null_mut());
@@ -326,7 +334,7 @@ mod imp {
             .collect();
         let widths: Vec<(i32, i32, i32)> = sizes.iter().map(|s| (s[0].cx, s[1].cx, s[2].cx)).collect();
         let (slots, width) = layout(&widths, dpi);
-        let placed = place(bar, notify, monitor, width);
+        let placed = place(bar, buttons, notify, monitor, width);
         let mut shown = false;
         if let Some(at) = placed {
             let height = at.bottom - at.top;
@@ -448,15 +456,19 @@ mod tests {
         let monitor = Rect { left: 0, top: 0, right: 1920, bottom: 1080 };
         let bar = Rect { left: 0, top: 1032, right: 1920, bottom: 1080 };
         let notify = Rect { left: 1700, top: 1032, right: 1920, bottom: 1080 };
-        assert_eq!(place(bar, notify, monitor, 120), Some(Rect { left: 1580, top: 1032, right: 1700, bottom: 1080 }));
+        let buttons = Rect { left: 851, top: 1032, right: 1027, bottom: 1080 };
+        assert_eq!(place(bar, buttons, notify, monitor, 120), Some(Rect { left: 1580, top: 1032, right: 1700, bottom: 1080 }));
         let hidden = Rect { top: 1078, bottom: 1126, ..bar };
-        assert_eq!(place(hidden, notify, monitor, 120), None);
+        assert_eq!(place(hidden, buttons, notify, monitor, 120), None);
         let top = Rect { top: 0, bottom: 48, ..bar };
-        assert_eq!(place(top, notify, monitor, 120), None);
+        assert_eq!(place(top, buttons, notify, monitor, 120), None);
         let side = Rect { left: 0, top: 0, right: 60, bottom: 1080 };
-        assert_eq!(place(side, notify, monitor, 120), None);
-        assert_eq!(place(bar, Rect { left: 50, ..notify }, monitor, 120), None);
-        assert_eq!(place(bar, notify, monitor, 0), None);
+        assert_eq!(place(side, buttons, notify, monitor, 120), None);
+        assert_eq!(place(bar, buttons, Rect { left: 50, ..notify }, monitor, 120), None);
+        assert_eq!(place(bar, buttons, notify, monitor, 0), None);
+        let crowded = Rect { right: 1620, ..buttons };
+        assert_eq!(place(bar, crowded, notify, monitor, 120), None);
+        assert_eq!(place(bar, Rect { right: 1580, ..buttons }, notify, monitor, 120).map(|r| r.left), Some(1580));
     }
 
     #[test]
