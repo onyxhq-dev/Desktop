@@ -150,6 +150,10 @@ fn text_rgb(low: bool, light: bool) -> [u8; 3] {
     }
 }
 
+fn mark_dpi(content: u32) -> u32 {
+    content * 4 / 3
+}
+
 fn content_dpi(dpi: u32, size: TaskbarSize) -> u32 {
     dpi * size.digits() / 14
 }
@@ -358,7 +362,7 @@ fn covers(window: Rect, monitor: Rect) -> bool {
 
 #[cfg(windows)]
 mod imp {
-    use super::{content_dpi, coverage, covers, digit_height, highlight, highlight_rect, layout, mark, over, paint, pixel, place, scaled, tooltip, widths, Mark, Reading, Rect, TaskbarSize, GREEN};
+    use super::{content_dpi, mark_dpi, coverage, covers, digit_height, highlight, highlight_rect, layout, mark, over, paint, pixel, place, scaled, tooltip, widths, Mark, Reading, Rect, TaskbarSize, GREEN};
     use std::cell::Cell;
     use std::ptr::{null, null_mut};
     use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -697,7 +701,7 @@ mod imp {
         let screen = GetDC(null_mut());
         let dc = CreateCompatibleDC(screen);
         let size = content_dpi(dpi, size);
-        let marks = [mark(false, size), mark(true, size)];
+        let marks = [mark(false, mark_dpi(size)), mark(true, mark_dpi(size))];
         let bolt = bolt(size);
         let digits = digit_height(size);
         let (slots, width) = layout(&widths(readings, &marks, &bolt, digits), size);
@@ -865,6 +869,18 @@ mod tests {
             assert_eq!(digit_height(content_dpi(144, size)), digits144);
             assert_eq!(percent_mark(42, digits96).height, digits96);
         }
+    }
+
+    #[test]
+    fn marks_stand_taller_than_the_digits_at_every_size() {
+        for size in [TaskbarSize::Small, TaskbarSize::Medium, TaskbarSize::Large] {
+            let content = content_dpi(96, size);
+            let digits = digit_height(content);
+            for keyboard in [false, true] {
+                assert!(mark(keyboard, mark_dpi(content)).height > digits, "{size:?} keyboard {keyboard}");
+            }
+        }
+        assert_eq!(mark(false, mark_dpi(96)).height, 20);
     }
 
     #[test]
