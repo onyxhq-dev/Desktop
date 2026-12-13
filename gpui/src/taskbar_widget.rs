@@ -126,32 +126,42 @@ fn mark(keyboard: bool, dpi: u32) -> Mark {
     let scale = dpi as f32 / 96.0;
     let stroke = 1.4 * scale;
     let height = scaled(if keyboard { 13 } else { 15 }, dpi);
-    let width = if keyboard { (height as f32 * 1.55).round() as i32 } else { (height as f32 * 0.68).round() as i32 | 1 };
-    let (w, h) = (width as f32, height as f32);
+    let h = height as f32;
+    let thin = (scale / 1.5).round().max(1.0);
+    let mut width = if keyboard { (h * 1.55).round() as i32 } else { (h * 0.68).round() as i32 | 1 };
+    let key = (0.1 * h).round().max(1.0);
+    let pitch = ((width as f32 - 2.0 * stroke - 2.2 * scale - key) / 5.0).round().max(2.0 * key);
+    let most = ((width as f32 - 2.0 * stroke - 2.2 * scale - key + 0.5) / pitch).floor().clamp(3.0, 5.0) as i32 + 1;
+    let span = (most - 1) as f32 * pitch + key;
+    if keyboard && (width - span as i32) % 2 != 0 {
+        width += 1;
+    }
+    let w = width as f32;
     let body = ((w / 2.0, h / 2.0), ((w - stroke) / 2.0, (h - stroke) / 2.0), if keyboard { 2.5 * scale } else { w / 2.0 });
     let mut solids = Vec::new();
     let green;
     if keyboard {
-        let key = (0.1 * h).round().max(1.0);
-        let room = w - 2.0 * stroke - 2.2 * scale - key;
-        let pitch = (room / 5.0).round().max(key + 1.0);
-        let most = if 5.0 * pitch <= room + 0.5 { 6 } else { 5 };
-        for (row, count) in [(0.29, most), (0.49, most - 1)] {
-            let cy = snap(row * h, key);
-            for i in 0..count {
-                let cx = snap(w / 2.0 + (i as f32 - (count - 1) as f32 / 2.0) * pitch, key);
-                solids.push(((cx, cy), (key / 2.0, key / 2.0), 0.3 * scale));
-            }
+        let x0 = (w - span) / 2.0;
+        for i in 0..most {
+            solids.push(((x0 + i as f32 * pitch + key / 2.0, snap(0.29 * h, key)), (key / 2.0, key / 2.0), 0.3 * scale));
         }
-        let bar = (0.19 * h).max(2.2 * scale) / 2.0;
-        let center = (w / 2.0, 0.73 * h);
+        let cy = snap(0.49 * h, key);
+        for i in 0..most - 1 {
+            let cx = snap(w / 2.0 + (i as f32 - (most - 2) as f32 / 2.0) * pitch, key);
+            solids.push(((cx, cy), (key / 2.0, key / 2.0), 0.3 * scale));
+        }
+        let size = (0.19 * h).round().max(3.0);
+        let size = if size % 2.0 == 0.0 { size + 1.0 } else { size };
+        let bar = size / 2.0;
+        let center = (w / 2.0, snap(0.73 * h, size));
         solids.push((center, (0.21 * w, bar), bar));
-        let ring = (bar * 0.55).max(0.5 * scale);
+        let ring = (size - 2.0 * thin) / 2.0;
         green = (center, (0.21 * w - (bar - ring), ring), ring);
     } else {
         solids.push(((w / 2.0, 0.155 * h), (stroke / 2.0, 0.155 * h), 0.0));
-        solids.push(((w / 2.0, 0.355 * h), (0.14 * w, 0.163 * h), w));
-        let half = (0.05 * w).max(0.55 * scale);
+        let housing = (2.0 * (0.14 * w - 0.5).round() + 1.0) / 2.0;
+        solids.push(((w / 2.0, 0.355 * h), (housing, 0.163 * h), w));
+        let half = (housing - thin).max(0.5);
         green = ((w / 2.0, 0.353 * h), (half, 0.101 * h), half);
     }
     let cells = (0..width * height)
@@ -737,6 +747,17 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_top_row_is_centered() {
+        for dpi in [96, 120, 144, 168, 192] {
+            let m = mark(true, dpi);
+            let y = (0.29 * m.height as f32) as i32;
+            for x in 0..m.width {
+                assert_eq!(at(&m, x, y).0, at(&m, m.width - 1 - x, y).0, "dpi {dpi} x {x}");
+            }
+        }
+    }
+
+    #[test]
     fn marks_scale_with_dpi() {
         for keyboard in [false, true] {
             let sizes: Vec<_> = [96, 120, 144, 192].map(|dpi| mark(keyboard, dpi)).iter().map(|m| (m.width, m.height)).collect();
@@ -764,7 +785,7 @@ mod tests {
             .flat_map(|light| [96, 144, 192].into_iter().flat_map(move |dpi| [false, true].map(|k| (mark(k, dpi), light))))
             .map(|(m, light)| (m, text_rgb(false, light), if light { [238, 238, 238] } else { [32, 32, 32] }))
             .collect();
-        let cell = 40 * 9 + 12;
+        let cell = 42 * 9 + 12;
         let mut image = image::RgbImage::new(cell * 2, cell * 6);
         for (n, (m, text, back)) in tiles.iter().enumerate() {
             let (ox, oy) = ((n as u32 % 2) * cell, (n as u32 / 2) * cell);
