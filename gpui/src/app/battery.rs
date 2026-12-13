@@ -989,6 +989,31 @@ impl AppView {
         }
     }
 
+    fn apply_battery_reading(&mut self, key: &str, readout: &DeviceReadout, woke: bool, cx: &mut Context<Self>) {
+        let Some(Tile { status: TileStatus::Connected(r), .. }) = self.devices.tiles.iter_mut().find(|t| t.key == key) else {
+            return;
+        };
+        let Some(percent) = readout.battery else { return };
+        r.battery = Some(percent);
+        r.charging = readout.charging;
+        self.battery.record_sample(key, now_unix(), percent, readout.charging, woke);
+        self.refresh_obs();
+        self.refresh_tray_battery();
+        self.check_low_battery_alerts(cx);
+        cx.notify();
+    }
+
+    pub(super) fn read_battery_now(&mut self, key: String, cx: &mut Context<Self>) {
+        let service = self.hid_service();
+        cx.spawn(async move |view, cx| {
+            if let Ok(Ok(device)) = service.connect(&key).await {
+                let readout = DeviceReadout::from_status(&device.status, None, Default::default());
+                let _ = view.update(cx, |v: &mut Self, cx| v.apply_battery_reading(&key, &readout, false, cx));
+            }
+        })
+        .detach();
+    }
+
     /// Reads connected mice again from time to time: their level is otherwise
     /// only as new as the last connect or write.
     pub(super) fn watch_battery(&mut self, cx: &mut Context<Self>) {
@@ -1038,21 +1063,7 @@ impl AppView {
                         Ok(Ok(device)) => {
                             let woke = sleeping.remove(&key);
                             let readout = DeviceReadout::from_status(&device.status, None, Default::default());
-                            let updated = view.update(cx, |v: &mut Self, cx| {
-                                let Some(Tile { status: TileStatus::Connected(r), .. }) =
-                                    v.devices.tiles.iter_mut().find(|t| t.key == key)
-                                else {
-                                    return;
-                                };
-                                let Some(percent) = readout.battery else { return };
-                                r.battery = Some(percent);
-                                r.charging = readout.charging;
-                                v.battery.record_sample(&key, now_unix(), percent, readout.charging, woke);
-                                v.refresh_obs();
-                                v.refresh_tray_battery();
-                                v.check_low_battery_alerts(cx);
-                                cx.notify();
-                            });
+                            let updated = view.update(cx, |v: &mut Self, cx| v.apply_battery_reading(&key, &readout, woke, cx));
                             if updated.is_err() {
                                 return;
                             }

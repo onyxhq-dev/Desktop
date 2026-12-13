@@ -10,6 +10,13 @@ pub(super) struct MouseTwins {
     probing: std::collections::HashSet<String>,
     failed: std::collections::HashMap<String, (u32, std::time::Instant)>,
     pair: Option<(String, String)>,
+    cabled: std::collections::HashSet<String>,
+}
+
+fn uncabled(before: &std::collections::HashSet<String>, now: &std::collections::HashSet<String>) -> Vec<String> {
+    let mut keys: Vec<String> = before.difference(now).cloned().collect();
+    keys.sort();
+    keys
 }
 
 impl MouseTwins {
@@ -82,6 +89,7 @@ impl AppView {
                 let present: std::collections::HashSet<String> = v.devices.tiles.iter().map(|t| t.key.clone()).collect();
                 v.twins.failed.retain(|k, _| present.contains(k));
                 v.follow_wired_twin(cx);
+                v.refresh_uncabled(cx);
                 let connected_brands: Vec<String> = v
                     .devices
                     .tiles
@@ -114,6 +122,29 @@ impl AppView {
             };
         })
         .detach();
+    }
+
+    fn refresh_uncabled(&mut self, cx: &mut Context<Self>) {
+        let now: std::collections::HashSet<String> = (0..self.devices.tiles.len())
+            .filter(|&i| self.wired_twin(i).is_some())
+            .map(|i| self.devices.tiles[i].key.clone())
+            .collect();
+        let off = uncabled(&self.twins.cabled, &now);
+        self.twins.cabled = now;
+        if off.is_empty() {
+            return;
+        }
+        for key in off {
+            let Some(Tile { status: TileStatus::Connected(r), .. }) = self.devices.tiles.iter_mut().find(|t| t.key == key) else {
+                continue;
+            };
+            r.charging = false;
+            crate::logging::log(&format!("[battery] {key} came off its cable; reading its battery again"));
+            self.read_battery_now(key, cx);
+        }
+        self.refresh_obs();
+        self.refresh_tray_battery();
+        cx.notify();
     }
 
     fn probe_twin(&mut self, key: String, cx: &mut Context<Self>) {
@@ -253,5 +284,18 @@ impl AppView {
             self.connect_tile(to, true, cx);
         }
         self.next_write(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uncabled;
+
+    #[test]
+    fn a_mouse_whose_cable_copy_left_is_read_again() {
+        let set = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<std::collections::HashSet<_>>();
+        assert_eq!(uncabled(&set(&["rx", "other"]), &set(&["other"])), ["rx"]);
+        assert!(uncabled(&set(&["rx"]), &set(&["rx", "new"])).is_empty());
+        assert!(uncabled(&set(&[]), &set(&[])).is_empty());
     }
 }
