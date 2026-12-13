@@ -2,12 +2,13 @@
 
 use crate::tray::BatteryStatus;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Reading {
     percent: u8,
     charging: bool,
     keyboard: bool,
     low: bool,
+    tooltip: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +34,7 @@ fn readings(statuses: &[(String, BatteryStatus)]) -> Vec<Reading> {
             charging: b.charging,
             keyboard: b.keyboard,
             low: !b.charging && b.percent <= b.alert_threshold,
+            tooltip: crate::tray::format_tooltip(Some(b)),
         })
         .collect()
 }
@@ -55,21 +57,35 @@ fn scaled(value: i32, dpi: u32) -> i32 {
     (value * dpi as i32 + 48) / 96
 }
 
-fn layout(widths: &[(i32, i32, i32)], dpi: u32) -> (Vec<[i32; 3]>, i32) {
+fn rgb(color: [u8; 4]) -> [u8; 3] {
+    [color[0], color[1], color[2]]
+}
+
+fn bar_fill(width: i32, percent: u8) -> i32 {
+    (width * percent.min(100) as i32 + 50) / 100
+}
+
+fn layout(widths: &[(i32, i32, i32)], dpi: u32) -> (Vec<[i32; 4]>, i32) {
     if widths.is_empty() {
         return (Vec::new(), 0);
     }
-    let (pad, gap, between) = (scaled(8, dpi), scaled(4, dpi), scaled(12, dpi));
+    let (pad, gap, between) = (scaled(8, dpi), scaled(4, dpi), scaled(18, dpi));
     let mut x = pad;
     let slots = widths
         .iter()
-        .map(|&(glyph, bolt, text)| {
-            let slot = [x, x + glyph + gap, x + glyph + gap + bolt];
-            x = slot[2] + text + between;
+        .map(|&(glyph, text, bolt)| {
+            let text_x = x + glyph + gap;
+            let bolt_x = text_x + text + if bolt > 0 { scaled(2, dpi) } else { 0 };
+            let slot = [x, text_x, bolt_x, bolt_x + bolt];
+            x = slot[3] + between;
             slot
         })
         .collect();
     (slots, x - between + pad)
+}
+
+fn tool_rect(slot: [i32; 4], height: i32) -> Rect {
+    Rect { left: slot[0], top: 0, right: slot[3], bottom: height }
 }
 
 fn place(taskbar: Rect, buttons: Rect, notify: Rect, monitor: Rect, width: i32) -> Option<Rect> {
@@ -89,7 +105,7 @@ fn covers(window: Rect, monitor: Rect) -> bool {
 
 #[cfg(windows)]
 mod imp {
-    use super::{covers, label, layout, place, scaled, text_rgb, Reading, Rect};
+    use super::{bar_fill, covers, label, layout, place, rgb, scaled, text_rgb, tool_rect, Reading, Rect};
     use std::cell::Cell;
     use std::ptr::{null, null_mut};
     use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -97,6 +113,7 @@ mod imp {
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+    use windows_sys::Win32::UI::Controls::*;
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -112,6 +129,8 @@ mod imp {
 
     thread_local! {
         static WINDOW: Cell<usize> = const { Cell::new(0) };
+        static TIP: Cell<usize> = const { Cell::new(0) };
+        static TOOLS: Cell<usize> = const { Cell::new(0) };
         static LAST: std::cell::RefCell<Option<(Vec<Reading>, [Rect; 4], u32, bool)>> = const { std::cell::RefCell::new(None) };
     }
 
@@ -173,6 +192,23 @@ mod imp {
             }
             lock().hwnd = hwnd as usize;
             WINDOW.with(|w| w.set(hwnd as usize));
+            let controls = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_WIN95_CLASSES };
+            InitCommonControlsEx(&controls);
+            let tip = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                TOOLTIPS_CLASSW,
+                null(),
+                WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                hwnd,
+                null_mut(),
+                instance,
+                null(),
+            );
+            TIP.with(|t| t.set(tip as usize));
             SetTimer(hwnd, TICK, 250, None);
             let hook = SetWinEventHook(
                 EVENT_SYSTEM_FOREGROUND,
@@ -215,6 +251,7 @@ mod imp {
             }
             WM_DESTROY => {
                 WINDOW.with(|w| w.set(0));
+                TIP.with(|t| t.set(0));
                 PostQuitMessage(0);
                 0
             }
@@ -316,20 +353,40 @@ mod imp {
         size
     }
 
+    unsafe fn retool(hwnd: HWND, readings: &[Reading], slots: &[[i32; 4]], height: i32) {
+        let tip = TIP.with(Cell::get) as HWND;
+        if tip.is_null() {
+            return;
+        }
+        let mut info = TTTOOLINFOW { cbSize: std::mem::offset_of!(TTTOOLINFOW, lpReserved) as u32, uFlags: TTF_SUBCLASS, hwnd, ..Default::default() };
+        for id in 0..TOOLS.with(|t| t.replace(readings.len())) {
+            info.uId = id;
+            SendMessageW(tip, TTM_DELTOOLW, 0, &info as *const _ as LPARAM);
+        }
+        for (id, (reading, slot)) in readings.iter().zip(slots).enumerate() {
+            let mut text = wide(&reading.tooltip);
+            let r = tool_rect(*slot, height);
+            info.uId = id;
+            info.rect = RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+            info.lpszText = text.as_mut_ptr();
+            SendMessageW(tip, TTM_ADDTOOLW, 0, &info as *const _ as LPARAM);
+        }
+    }
+
     unsafe fn draw(hwnd: HWND, readings: &[Reading]) -> bool {
         let Some((taskbar, bar, buttons, notify, monitor)) = geometry() else { return false };
         let dpi = GetDpiForWindow(taskbar).max(96);
         let light = crate::tray::light_taskbar();
         let screen = GetDC(null_mut());
         let dc = CreateCompatibleDC(screen);
-        let fonts = [font(scaled(16, dpi), "Segoe MDL2 Assets"), font(scaled(12, dpi), "Segoe MDL2 Assets"), font(scaled(12, dpi), "Segoe UI")];
+        let fonts = [font(scaled(16, dpi), "Segoe MDL2 Assets"), font(scaled(12, dpi), "Segoe UI"), font(scaled(12, dpi), "Segoe MDL2 Assets")];
         let old_font = SelectObject(dc, fonts[0] as HGDIOBJ);
         let texts: Vec<[Vec<u16>; 3]> = readings
             .iter()
             .map(|r| {
                 let glyph = if r.keyboard { "\u{E765}" } else { "\u{E962}" };
                 let bolt = if r.charging { "\u{E945}" } else { "" };
-                [glyph.encode_utf16().collect(), bolt.encode_utf16().collect(), label(r).encode_utf16().collect()]
+                [glyph.encode_utf16().collect(), label(r).encode_utf16().collect(), bolt.encode_utf16().collect()]
             })
             .collect();
         let sizes: Vec<[SIZE; 3]> = texts
@@ -361,25 +418,47 @@ mod imp {
                 pixels.fill(0);
                 SetBkMode(dc, TRANSPARENT as i32);
                 SetTextColor(dc, 0x00FF_FFFF);
+                let thickness = scaled(2, dpi);
+                let text_top = |size: &[SIZE; 3]| (height - size[1].cy - thickness) / 2;
                 for ((text, size), slot) in texts.iter().zip(&sizes).zip(&slots) {
+                    let top = text_top(size);
+                    let rows = [(height - size[0].cy) / 2, top, top + (size[1].cy - size[2].cy) / 2];
                     for i in 0..3 {
                         SelectObject(dc, fonts[i] as HGDIOBJ);
-                        TextOutW(dc, slot[i], (height - size[i].cy) / 2, text[i].as_ptr(), text[i].len() as i32);
+                        TextOutW(dc, slot[i], rows[i], text[i].as_ptr(), text[i].len() as i32);
                     }
                 }
                 GdiFlush();
+                let span = |start: i32, end: i32| start.clamp(0, width) as usize..end.clamp(0, width) as usize;
                 let mut row = vec![text_rgb(false, light); width as usize];
-                for ((r, slot), w) in readings.iter().zip(&slots).zip(&widths) {
+                for (r, slot) in readings.iter().zip(&slots) {
                     if r.low {
-                        let start = slot[2].clamp(0, width) as usize;
-                        let end = (slot[2] + w.2).clamp(0, width) as usize;
-                        row[start..end].fill(text_rgb(true, light));
+                        row[span(slot[1], slot[2])].fill(text_rgb(true, light));
                     }
+                    row[span(slot[2], slot[3])].fill(rgb(crate::tray::level_color(r.percent, true)));
                 }
+                let paint = |color: [u8; 3], alpha: u32| {
+                    let [red, green, blue] = color.map(|c| c as u32 * alpha / 255);
+                    (alpha.max(1) << 24) | (red << 16) | (green << 8) | blue
+                };
                 for (i, pixel) in pixels.iter_mut().enumerate() {
-                    let coverage = (*pixel >> 8) & 0xFF;
-                    let [red, green, blue] = row[i % width as usize].map(|c| c as u32 * coverage / 255);
-                    *pixel = (coverage.max(1) << 24) | (red << 16) | (green << 8) | blue;
+                    *pixel = paint(row[i % width as usize], (*pixel >> 8) & 0xFF);
+                }
+                for ((r, slot), size) in readings.iter().zip(&slots).zip(&sizes) {
+                    let top = text_top(size) + size[1].cy;
+                    let filled = bar_fill(size[1].cx, r.percent);
+                    let level = rgb(crate::tray::level_color(r.percent, r.charging));
+                    for y in top.max(0)..(top + thickness).min(height) {
+                        for dx in 0..size[1].cx {
+                            let x = slot[1] + dx;
+                            if !(0..width).contains(&x) {
+                                continue;
+                            }
+                            let (color, alpha) = if dx < filled { (level, 255) } else { (text_rgb(false, light), 72) };
+                            let alpha = if dx == 0 || dx == size[1].cx - 1 { alpha / 2 } else { alpha };
+                            pixels[(y * width + x) as usize] = paint(color, alpha);
+                        }
+                    }
                 }
                 let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
                 let origin = POINT { x: 0, y: 0 };
@@ -388,6 +467,7 @@ mod imp {
                 shown = UpdateLayeredWindow(hwnd, screen, &position, &size, dc, &origin, 0, &blend, ULW_ALPHA) != 0;
                 if shown {
                     SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    retool(hwnd, readings, &slots, height);
                 }
                 SelectObject(dc, old_bitmap);
             }
@@ -432,12 +512,29 @@ mod tests {
         assert_eq!(
             got,
             [
-                Reading { percent: 93, charging: false, keyboard: false, low: false },
-                Reading { percent: 20, charging: false, keyboard: true, low: true },
-                Reading { percent: 10, charging: true, keyboard: false, low: false },
+                Reading { percent: 93, charging: false, keyboard: false, low: false, tooltip: "Device - 93%".into() },
+                Reading { percent: 20, charging: false, keyboard: true, low: true, tooltip: "Device - 20%".into() },
+                Reading { percent: 10, charging: true, keyboard: false, low: false, tooltip: "Device - 10% (Charging)".into() },
             ]
         );
         assert!(readings(&[]).is_empty());
+        let mut estimated = status(42, false, true);
+        estimated.1.estimate = Some("about 9h left".into());
+        assert_eq!(readings(&[estimated.clone()])[0].tooltip, crate::tray::format_tooltip(Some(&estimated.1)));
+        assert_eq!(readings(&[estimated])[0].tooltip, "Device - 42% - about 9h left");
+    }
+
+    #[test]
+    fn bar_fills_by_percent_in_the_level_color() {
+        assert_eq!(bar_fill(30, 0), 0);
+        assert_eq!(bar_fill(30, 42), 13);
+        assert_eq!(bar_fill(30, 100), 30);
+        assert_eq!(bar_fill(30, 250), 30);
+        assert_eq!(rgb(crate::tray::level_color(51, false)), [34, 197, 94]);
+        assert_eq!(rgb(crate::tray::level_color(50, false)), [245, 158, 11]);
+        assert_eq!(rgb(crate::tray::level_color(21, false)), [245, 158, 11]);
+        assert_eq!(rgb(crate::tray::level_color(20, false)), [239, 68, 68]);
+        assert_eq!(rgb(crate::tray::level_color(20, true)), [52, 211, 153]);
     }
 
     #[test]
@@ -450,14 +547,16 @@ mod tests {
     }
 
     #[test]
-    fn layout_pads_scales_and_leaves_room_for_the_bolt() {
+    fn layout_pads_scales_and_puts_the_bolt_after_the_percent() {
         assert_eq!(layout(&[], 96), (Vec::new(), 0));
-        let (slots, width) = layout(&[(16, 0, 24), (16, 10, 30)], 96);
-        assert_eq!(slots, [[8, 28, 28], [64, 84, 94]]);
-        assert_eq!(width, 94 + 30 + 8);
-        let (slots, width) = layout(&[(16, 0, 24)], 144);
-        assert_eq!(slots, [[12, 34, 34]]);
-        assert_eq!(width, 34 + 24 + 12);
+        let (slots, width) = layout(&[(16, 24, 0), (16, 30, 10)], 96);
+        assert_eq!(slots, [[8, 28, 52, 52], [70, 90, 122, 132]]);
+        assert_eq!(width, 132 + 8);
+        assert_eq!(tool_rect(slots[0], 48), Rect { left: 8, top: 0, right: 52, bottom: 48 });
+        assert_eq!(tool_rect(slots[1], 48), Rect { left: 70, top: 0, right: 132, bottom: 48 });
+        let (slots, width) = layout(&[(16, 24, 0)], 144);
+        assert_eq!(slots, [[12, 34, 58, 58]]);
+        assert_eq!(width, 58 + 12);
     }
 
     #[test]

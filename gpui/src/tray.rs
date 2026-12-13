@@ -196,7 +196,7 @@ fn same_exe(entry: &str, exe: &str) -> bool {
     entry == exe || resolved.is_some_and(|path| path == exe)
 }
 
-fn level_color(percent: u8, charging: bool) -> [u8; 4] {
+pub(crate) fn level_color(percent: u8, charging: bool) -> [u8; 4] {
     if charging {
         [52, 211, 153, 255] // emerald
     } else if percent <= 20 {
