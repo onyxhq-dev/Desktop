@@ -39,8 +39,44 @@ fn readings(statuses: &[(String, BatteryStatus)]) -> Vec<Reading> {
         .collect()
 }
 
-fn label(reading: &Reading) -> String {
-    format!("{}%", reading.percent)
+const PERCENT_SIGN: [u8; 7] = [0b11000, 0b11001, 0b00010, 0b00100, 0b01000, 0b10011, 0b00011];
+
+fn glyphs(percent: u8) -> Vec<(i32, &'static [u8; 7])> {
+    use crate::tray::{DIGITS_5X7, NARROW_ONE, NARROW_ZERO};
+    let mut glyphs = if percent >= 100 {
+        vec![(3, &NARROW_ONE), (4, &NARROW_ZERO), (4, &NARROW_ZERO)]
+    } else if percent >= 10 {
+        vec![(5, &DIGITS_5X7[percent as usize / 10]), (5, &DIGITS_5X7[percent as usize % 10])]
+    } else {
+        vec![(5, &DIGITS_5X7[percent as usize])]
+    };
+    glyphs.push((5, &PERCENT_SIGN));
+    glyphs
+}
+
+fn digit_scale(dpi: u32) -> i32 {
+    scaled(2, dpi).max(1)
+}
+
+fn percent_width(percent: u8, scale: i32) -> i32 {
+    let glyphs = glyphs(percent);
+    (glyphs.iter().map(|g| g.0).sum::<i32>() + glyphs.len() as i32 - 1) * scale
+}
+
+fn percent_mark(percent: u8, scale: i32) -> Mark {
+    let (width, height) = (percent_width(percent, scale), 7 * scale);
+    let mut cells = vec![(0, 0); (width * height) as usize];
+    let mut left = 0;
+    for (w, rows) in glyphs(percent) {
+        for (i, cell) in cells.iter_mut().enumerate() {
+            let (x, y) = (i as i32 % width - left, i as i32 / width);
+            if (0..w * scale).contains(&x) && rows[(y / scale) as usize] >> (w - 1 - x / scale) & 1 != 0 {
+                cell.0 = 255;
+            }
+        }
+        left += (w + 1) * scale;
+    }
+    Mark { width, height, cells }
 }
 
 fn tooltip(readings: &[Reading]) -> String {
@@ -154,11 +190,17 @@ fn mark(keyboard: bool, dpi: u32) -> Mark {
         let size = if size % 2.0 == 0.0 { size + 1.0 } else { size };
         let bar = size / 2.0;
         let center = (w / 2.0, snap(0.73 * h, size));
-        solids.push((center, (0.21 * w, bar), bar));
+        let mut bw = (0.42 * w).round();
+        if (bw as i32 - width) % 2 != 0 {
+            bw += 1.0;
+        }
+        let bx = bw / 2.0;
+        solids.push((center, (bx, bar), bar));
         let ring = (size - 2.0 * thin) / 2.0;
-        green = (center, (0.21 * w - (bar - ring), ring), ring);
+        green = (center, (bx - (bar - ring), ring), ring);
     } else {
-        solids.push(((w / 2.0, 0.155 * h), (stroke / 2.0, 0.155 * h), 0.0));
+        let line = (2.0 * ((stroke - 1.0) / 2.0).round() + 1.0) / 2.0;
+        solids.push(((w / 2.0, 0.155 * h), (line, 0.155 * h), 0.0));
         let housing = (2.0 * (0.14 * w - 0.5).round() + 1.0) / 2.0;
         solids.push(((w / 2.0, 0.355 * h), (housing, 0.163 * h), w));
         let half = (housing - thin).max(0.5);
@@ -204,6 +246,44 @@ fn layout(widths: &[(i32, i32, i32)], dpi: u32) -> (Vec<[i32; 4]>, i32) {
     (slots, x - between + pad)
 }
 
+fn widths(readings: &[Reading], marks: &[Mark; 2], bolt: &Mark, scale: i32) -> Vec<(i32, i32, i32)> {
+    readings
+        .iter()
+        .map(|r| (marks[r.keyboard as usize].width, percent_width(r.percent, scale), if r.charging { bolt.width } else { 0 }))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint(readings: &[Reading], slots: &[[i32; 4]], marks: &[Mark; 2], bolt: &Mark, scale: i32, width: i32, height: i32, light: bool) -> (Vec<(u8, u8)>, Vec<[u8; 3]>) {
+    let mut layer = vec![(0u8, 0u8); (width * height) as usize];
+    let mut stamp = |m: &Mark, left: i32, top: i32| {
+        for (j, &cell) in m.cells.iter().enumerate() {
+            let (x, y) = (left + j as i32 % m.width, top + j as i32 / m.width);
+            if (0..width).contains(&x) && (0..height).contains(&y) {
+                layer[(y * width + x) as usize] = cell;
+            }
+        }
+    };
+    let span = |start: i32, end: i32| start.clamp(0, width) as usize..end.clamp(0, width) as usize;
+    let mut row = vec![text_rgb(false, light); width as usize];
+    for (r, slot) in readings.iter().zip(slots) {
+        let m = &marks[r.keyboard as usize];
+        let top = (height - m.height) / 2;
+        stamp(m, slot[0], top);
+        let digits = percent_mark(r.percent, scale);
+        let top = top + (m.height - digits.height).div_euclid(2);
+        stamp(&digits, slot[1], top);
+        if r.charging {
+            stamp(bolt, slot[2], top + (digits.height - bolt.height).div_euclid(2));
+        }
+        if r.low {
+            row[span(slot[1], slot[2])].fill(text_rgb(true, light));
+        }
+        row[span(slot[2], slot[3])].fill(rgb(crate::tray::level_color(r.percent, true)));
+    }
+    (layer, row)
+}
+
 fn place(taskbar: Rect, buttons: Rect, notify: Rect, monitor: Rect, width: i32) -> Option<Rect> {
     let height = taskbar.bottom - taskbar.top;
     let at_bottom = taskbar.bottom == monitor.bottom
@@ -221,7 +301,7 @@ fn covers(window: Rect, monitor: Rect) -> bool {
 
 #[cfg(windows)]
 mod imp {
-    use super::{coverage, covers, highlight, highlight_rect, label, layout, mark, over, pixel, place, rgb, scaled, text_rgb, tooltip, Reading, Rect, GREEN};
+    use super::{coverage, covers, digit_scale, highlight, highlight_rect, layout, mark, over, paint, pixel, place, scaled, tooltip, widths, Mark, Reading, Rect, GREEN};
     use std::cell::Cell;
     use std::ptr::{null, null_mut};
     use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -508,6 +588,47 @@ mod imp {
         SendMessageW(tip, message, 0, &info as *const _ as LPARAM);
     }
 
+    pub(super) fn bolt(dpi: u32) -> Mark {
+        unsafe {
+            let screen = GetDC(null_mut());
+            let dc = CreateCompatibleDC(screen);
+            let font = font(scaled(12, dpi), "Segoe MDL2 Assets", FW_NORMAL);
+            let old_font = SelectObject(dc, font as HGDIOBJ);
+            let text = wide("\u{E945}");
+            let size = measure(dc, &text[..text.len() - 1]);
+            let (width, height) = (size.cx.max(0), size.cy.max(0));
+            let mut cells = Vec::new();
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = width;
+            info.bmiHeader.biHeight = -height;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            let mut bits: *mut core::ffi::c_void = null_mut();
+            let bitmap = if width > 0 && height > 0 { CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0) } else { null_mut() };
+            if !bitmap.is_null() && !bits.is_null() {
+                let old_bitmap = SelectObject(dc, bitmap as HGDIOBJ);
+                SetBkMode(dc, TRANSPARENT as i32);
+                SetTextColor(dc, 0x00FF_FFFF);
+                TextOutW(dc, 0, 0, text.as_ptr(), text.len() as i32 - 1);
+                GdiFlush();
+                let pixels = std::slice::from_raw_parts(bits as *const u32, (width * height) as usize);
+                cells = pixels.iter().map(|p| (((p >> 8) & 0xFF) as u8, 0)).collect();
+                SelectObject(dc, old_bitmap);
+            }
+            if !bitmap.is_null() {
+                DeleteObject(bitmap as HGDIOBJ);
+            }
+            SelectObject(dc, old_font);
+            DeleteObject(font as HGDIOBJ);
+            DeleteDC(dc);
+            ReleaseDC(null_mut(), screen);
+            let rows: Vec<i32> = (0..height).filter(|y| cells.get((y * width) as usize..((y + 1) * width) as usize).is_some_and(|r| r.iter().any(|c| c.0 > 0))).collect();
+            let (first, last) = (rows.first().copied().unwrap_or(0), rows.last().map_or(0, |l| l + 1));
+            Mark { width, height: last - first, cells: cells[(first * width) as usize..(last * width) as usize].to_vec() }
+        }
+    }
+
     unsafe fn draw(hwnd: HWND, readings: &[Reading]) -> bool {
         let Some((taskbar, bar, buttons, notify, monitor)) = geometry() else { return false };
         let dpi = GetDpiForWindow(taskbar).max(96);
@@ -515,29 +636,9 @@ mod imp {
         let screen = GetDC(null_mut());
         let dc = CreateCompatibleDC(screen);
         let marks = [mark(false, dpi), mark(true, dpi)];
-        let fonts = [
-            font(scaled(12, dpi), "Segoe UI", FW_SEMIBOLD),
-            font(scaled(12, dpi), "Segoe MDL2 Assets", FW_NORMAL),
-        ];
-        let old_font = SelectObject(dc, fonts[0] as HGDIOBJ);
-        let texts: Vec<[Vec<u16>; 2]> = readings
-            .iter()
-            .map(|r| {
-                let bolt = if r.charging { "\u{E945}" } else { "" };
-                [label(r).encode_utf16().collect(), bolt.encode_utf16().collect()]
-            })
-            .collect();
-        let sizes: Vec<[SIZE; 2]> = texts
-            .iter()
-            .map(|t| {
-                std::array::from_fn(|i| {
-                    SelectObject(dc, fonts[i] as HGDIOBJ);
-                    measure(dc, &t[i])
-                })
-            })
-            .collect();
-        let widths: Vec<(i32, i32, i32)> = readings.iter().zip(&sizes).map(|(r, s)| (marks[r.keyboard as usize].width, s[0].cx, s[1].cx)).collect();
-        let (slots, width) = layout(&widths, dpi);
+        let bolt = bolt(dpi);
+        let scale = digit_scale(dpi);
+        let (slots, width) = layout(&widths(readings, &marks, &bolt, scale), dpi);
         let placed = place(bar, buttons, notify, monitor, width);
         let mut shown = false;
         if let Some(at) = placed {
@@ -553,35 +654,7 @@ mod imp {
             if !bitmap.is_null() && !bits.is_null() {
                 let old_bitmap = SelectObject(dc, bitmap as HGDIOBJ);
                 let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (width * height) as usize);
-                pixels.fill(0);
-                SetBkMode(dc, TRANSPARENT as i32);
-                SetTextColor(dc, 0x00FF_FFFF);
-                let mut layer = vec![(0u8, 0u8); pixels.len()];
-                for (((r, text), size), slot) in readings.iter().zip(&texts).zip(&sizes).zip(&slots) {
-                    let top = (height - size[0].cy) / 2;
-                    let rows = [top, top + (size[0].cy - size[1].cy) / 2];
-                    for i in 0..2 {
-                        SelectObject(dc, fonts[i] as HGDIOBJ);
-                        TextOutW(dc, slot[i + 1], rows[i], text[i].as_ptr(), text[i].len() as i32);
-                    }
-                    let m = &marks[r.keyboard as usize];
-                    let top = (height - m.height) / 2;
-                    for (j, &cell) in m.cells.iter().enumerate() {
-                        let (x, y) = (slot[0] + j as i32 % m.width, top + j as i32 / m.width);
-                        if (0..width).contains(&x) && (0..height).contains(&y) {
-                            layer[(y * width + x) as usize] = cell;
-                        }
-                    }
-                }
-                GdiFlush();
-                let span = |start: i32, end: i32| start.clamp(0, width) as usize..end.clamp(0, width) as usize;
-                let mut row = vec![text_rgb(false, light); width as usize];
-                for (r, slot) in readings.iter().zip(&slots) {
-                    if r.low {
-                        row[span(slot[1], slot[2])].fill(text_rgb(true, light));
-                    }
-                    row[span(slot[2], slot[3])].fill(rgb(crate::tray::level_color(r.percent, true)));
-                }
+                let (layer, row) = paint(readings, &slots, &marks, &bolt, scale, width, height, light);
                 let (shade, strength) = highlight(light);
                 let area = highlight_rect(width, height, dpi);
                 let hover = HOVER.with(Cell::get);
@@ -589,7 +662,7 @@ mod imp {
                     let (x, y) = (i as i32 % width, i as i32 / width);
                     let under = if hover { strength * coverage(x, y, area, scaled(4, dpi)) / 255 } else { 0 };
                     let (text, green) = layer[i];
-                    let (color, alpha) = over(GREEN, green as u32, row[x as usize], ((*p >> 8) & 0xFF).max(text as u32));
+                    let (color, alpha) = over(GREEN, green as u32, row[x as usize], text as u32);
                     *p = pixel(color, alpha, shade, under);
                 }
                 let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
@@ -606,10 +679,6 @@ mod imp {
             if !bitmap.is_null() {
                 DeleteObject(bitmap as HGDIOBJ);
             }
-        }
-        SelectObject(dc, old_font);
-        for f in fonts {
-            DeleteObject(f as HGDIOBJ);
         }
         DeleteDC(dc);
         ReleaseDC(null_mut(), screen);
@@ -664,9 +733,7 @@ mod tests {
     }
 
     #[test]
-    fn labels_and_colors_follow_level_and_taskbar_theme() {
-        assert_eq!(label(&readings(&[status(7, false, false)])[0]), "7%");
-        assert_eq!(label(&readings(&[status(100, true, false)])[0]), "100%");
+    fn colors_follow_level_and_taskbar_theme() {
         assert_eq!(text_rgb(false, false), [255, 255, 255]);
         assert_eq!(text_rgb(false, true), [28, 28, 28]);
         assert_eq!(text_rgb(true, true), text_rgb(true, false));
@@ -702,6 +769,64 @@ mod tests {
         assert_eq!(pixel([255, 255, 255], 0, [255, 255, 255], 32), 0x2020_2020);
         assert_eq!(pixel([239, 68, 68], 255, [255, 255, 255], 32), 0xFFEF_4444);
         assert_eq!(pixel([0, 0, 0], 128, [255, 255, 255], 32), (143 << 24) | 0x000F_0F0F);
+    }
+
+    #[test]
+    fn percent_width_counts_glyphs_and_scaled_gaps() {
+        let cases = [(1, 11), (9, 11), (10, 17), (42, 17), (99, 17), (100, 19)];
+        for (percent, width) in cases {
+            assert_eq!(percent_width(percent, 1), width, "{percent}");
+            assert_eq!(percent_width(percent, 2), 2 * width, "{percent}");
+        }
+        assert_eq!(digit_scale(96), 2);
+        assert_eq!(digit_scale(144), 3);
+        assert_eq!(digit_scale(192), 4);
+    }
+
+    #[test]
+    fn percent_is_drawn_from_the_pixel_font() {
+        let m = percent_mark(42, 1);
+        assert_eq!((m.width, m.height), (17, 7));
+        let glyphs = [crate::tray::DIGITS_5X7[4], crate::tray::DIGITS_5X7[2], PERCENT_SIGN];
+        for y in 0..7 {
+            for x in 0..17 {
+                let on = x % 6 < 5 && glyphs[x as usize / 6][y as usize] >> (4 - x % 6) & 1 != 0;
+                assert_eq!(at(&m, x, y).0, if on { 255 } else { 0 }, "{x},{y}");
+            }
+        }
+        let doubled = percent_mark(42, 2);
+        assert_eq!((doubled.width, doubled.height), (34, 14));
+        for (i, &(t, _)) in doubled.cells.iter().enumerate() {
+            let (x, y) = (i as i32 % 34, i as i32 / 34);
+            assert_eq!(t, at(&m, x / 2, y / 2).0);
+        }
+        let hundred = percent_mark(100, 1);
+        assert_eq!(at(&hundred, 1, 0).0, 255);
+        assert_eq!(at(&hundred, 0, 0).0, 0);
+        assert!((0..7).all(|y| at(&hundred, 3, y).0 == 0));
+    }
+
+    #[test]
+    fn percent_sign_has_two_dots_and_a_slash() {
+        assert!(PERCENT_SIGN.iter().all(|&r| r < 32) && PERCENT_SIGN.iter().all(|&r| r != 0));
+        assert_eq!(PERCENT_SIGN[0] & 0b11000, 0b11000);
+        assert_eq!(PERCENT_SIGN[6] & 0b00011, 0b00011);
+        assert_eq!(PERCENT_SIGN[3], 0b00100);
+        assert_eq!(glyphs(7).last().unwrap().1, &PERCENT_SIGN);
+    }
+
+    #[test]
+    fn paint_centers_digits_on_the_mark_and_tints_low_readings() {
+        let marks = [mark(false, 96), mark(true, 96)];
+        let bolt = Mark { width: 0, height: 0, cells: Vec::new() };
+        let rs = readings(&[status(42, false, false), status(10, false, true)]);
+        let (slots, width) = layout(&widths(&rs, &marks, &bolt, 2), 96);
+        assert_eq!(slots[0][2] - slots[0][1], 34);
+        let (layer, row) = paint(&rs, &slots, &marks, &bolt, 2, width, 48, false);
+        let lit: Vec<i32> = (0..48).filter(|y| (slots[0][1]..slots[0][2]).any(|x| layer[(y * width + x) as usize].0 == 255)).collect();
+        assert_eq!((lit[0], lit.len()), (16, 14));
+        assert_eq!(row[slots[0][1] as usize], text_rgb(false, false));
+        assert_eq!(row[slots[1][1] as usize], text_rgb(true, false));
     }
 
     fn at(m: &Mark, x: i32, y: i32) -> (u8, u8) {
@@ -776,6 +901,7 @@ mod tests {
         assert!(color[0] > GREEN[0] && color[0] < 255);
     }
 
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn write_marks_preview() {
@@ -785,8 +911,44 @@ mod tests {
             .flat_map(|light| [96, 144, 192].into_iter().flat_map(move |dpi| [false, true].map(|k| (mark(k, dpi), light))))
             .map(|(m, light)| (m, text_rgb(false, light), if light { [238, 238, 238] } else { [32, 32, 32] }))
             .collect();
+        let mut strips = Vec::new();
+        for light in [false, true] {
+            for dpi in [96, 144, 192] {
+                let marks = [mark(false, dpi), mark(true, dpi)];
+                let bolt = imp::bolt(dpi);
+                let scale = digit_scale(dpi);
+                let rs = readings(&[status(34, false, false), status(42, false, true), status(10, false, false), status(100, true, true)]);
+                let (slots, width) = layout(&widths(&rs, &marks, &bolt, scale), dpi);
+                let height = scaled(48, dpi);
+                let (layer, row) = paint(&rs, &slots, &marks, &bolt, scale, width, height, light);
+                let back = if light { [238, 238, 238] } else { [32, 32, 32] };
+                let px: Vec<[u8; 3]> = layer
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(t, g))| {
+                        let (color, alpha) = over(GREEN, g as u32, row[i % width as usize], t as u32);
+                        std::array::from_fn(|c| ((color[c] as u32 * alpha + back[c] as u32 * (255 - alpha)) / 255) as u8)
+                    })
+                    .collect();
+                strips.push((width as u32, height as u32, px));
+            }
+        }
         let cell = 42 * 9 + 12;
-        let mut image = image::RgbImage::new(cell * 2, cell * 6);
+        let strip_zoom = 3u32;
+        let strips_height: u32 = strips.iter().map(|s| s.1 * (1 + strip_zoom)).sum();
+        let strips_width = strips.iter().map(|s| s.0 * strip_zoom).max().unwrap_or(0);
+        let mut image = image::RgbImage::new((cell * 2).max(strips_width), cell * 6 + strips_height);
+        let mut oy = cell * 6;
+        for (w, h, px) in &strips {
+            for (i, p) in px.iter().enumerate() {
+                let (x, y) = (i as u32 % w, i as u32 / w);
+                image.put_pixel(x, oy + y, image::Rgb(*p));
+                for d in 0..strip_zoom * strip_zoom {
+                    image.put_pixel(x * strip_zoom + d % strip_zoom, oy + h + y * strip_zoom + d / strip_zoom, image::Rgb(*p));
+                }
+            }
+            oy += h * (1 + strip_zoom);
+        }
         for (n, (m, text, back)) in tiles.iter().enumerate() {
             let (ox, oy) = ((n as u32 % 2) * cell, (n as u32 / 2) * cell);
             for y in 0..cell {
