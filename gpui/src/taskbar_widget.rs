@@ -305,7 +305,7 @@ fn covers(window: Rect, monitor: Rect) -> bool {
 
 #[cfg(windows)]
 mod imp {
-    use super::{coverage, covers, digit_scale, highlight, highlight_rect, layout, mark, over, paint, pixel, place, scaled, tooltip, widths, Mark, Reading, Rect, GREEN};
+    use super::{content_dpi, coverage, covers, digit_scale, highlight, highlight_rect, layout, mark, over, paint, pixel, place, scaled, tooltip, widths, Mark, Reading, Rect, GREEN};
     use std::cell::Cell;
     use std::ptr::{null, null_mut};
     use std::sync::{Mutex, MutexGuard, PoisonError};
