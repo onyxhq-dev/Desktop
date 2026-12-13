@@ -9,6 +9,7 @@ struct Reading {
     keyboard: bool,
     low: bool,
     name: String,
+    estimate: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +88,7 @@ fn readings(statuses: &[(String, BatteryStatus)]) -> Vec<Reading> {
             keyboard: b.keyboard,
             low: !b.charging && b.percent <= b.alert_threshold,
             name: b.name.clone(),
+            estimate: b.estimate.clone(),
         })
         .collect()
 }
@@ -135,7 +137,13 @@ fn percent_mark(percent: u8, height: i32) -> Mark {
 fn tooltip(readings: &[Reading]) -> String {
     readings
         .iter()
-        .map(|r| format!("{}: {}%{}", r.name, r.percent, if r.charging { " (Charging)" } else { "" }))
+        .map(|r| {
+            let line = format!("{}: {}%{}", r.name, r.percent, if r.charging { " (Charging)" } else { "" });
+            match &r.estimate {
+                Some(estimate) => format!("{line} - {estimate}"),
+                None => line,
+            }
+        })
         .collect::<Vec<_>>()
         .join("\r\n")
 }
@@ -779,9 +787,9 @@ mod tests {
         assert_eq!(
             got,
             [
-                Reading { percent: 93, charging: false, keyboard: false, low: false, name: "Device".into() },
-                Reading { percent: 20, charging: false, keyboard: true, low: true, name: "Device".into() },
-                Reading { percent: 10, charging: true, keyboard: false, low: false, name: "Device".into() },
+                Reading { percent: 93, charging: false, keyboard: false, low: false, name: "Device".into(), estimate: None },
+                Reading { percent: 20, charging: false, keyboard: true, low: true, name: "Device".into(), estimate: None },
+                Reading { percent: 10, charging: true, keyboard: false, low: false, name: "Device".into(), estimate: None },
             ]
         );
         assert!(readings(&[]).is_empty());
@@ -796,6 +804,11 @@ mod tests {
         assert_eq!(tooltip(&readings(&[headset, mouse])), "EDIFIER WH950NB: 10%\r\nRazer DeathAdder V3 Pro: 53% (Charging)");
         assert_eq!(tooltip(&readings(&[status(7, false, true)])), "Device: 7%");
         assert_eq!(tooltip(&[]), "");
+        let mut draining = status(76, false, false);
+        draining.1.estimate = Some("about 1d 14h left".into());
+        let mut filling = status(60, true, true);
+        filling.1.estimate = Some("full in 1h".into());
+        assert_eq!(tooltip(&readings(&[draining, filling])), "Device: 76% - about 1d 14h left\r\nDevice: 60% (Charging) - full in 1h");
     }
 
     #[test]
