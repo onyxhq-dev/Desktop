@@ -99,6 +99,82 @@ fn pixel(color: [u8; 3], alpha: u32, shade: [u8; 3], under: u32) -> u32 {
     ((alpha + under).max(1) << 24) | (red << 16) | (green << 8) | blue
 }
 
+const GREEN: [u8; 3] = [0x69, 0xD2, 0x8D];
+
+struct Mark {
+    width: i32,
+    height: i32,
+    cells: Vec<(u8, u8)>,
+}
+
+fn rounded_box(x: f32, y: f32, center: (f32, f32), half: (f32, f32), radius: f32) -> f32 {
+    let radius = radius.min(half.0).min(half.1);
+    let qx = (x - center.0).abs() - half.0 + radius;
+    let qy = (y - center.1).abs() - half.1 + radius;
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius
+}
+
+fn fill(distance: f32) -> f32 {
+    (0.5 - distance).clamp(0.0, 1.0)
+}
+
+fn snap(center: f32, size: f32) -> f32 {
+    (center - size / 2.0).round() + size / 2.0
+}
+
+fn mark(keyboard: bool, dpi: u32) -> Mark {
+    let scale = dpi as f32 / 96.0;
+    let stroke = 1.4 * scale;
+    let height = scaled(if keyboard { 13 } else { 15 }, dpi);
+    let width = if keyboard { (height as f32 * 1.55).round() as i32 } else { (height as f32 * 0.68).round() as i32 | 1 };
+    let (w, h) = (width as f32, height as f32);
+    let body = ((w / 2.0, h / 2.0), ((w - stroke) / 2.0, (h - stroke) / 2.0), if keyboard { 2.5 * scale } else { w / 2.0 });
+    let mut solids = Vec::new();
+    let green;
+    if keyboard {
+        let key = (0.1 * h).round().max(1.0);
+        let room = w - 2.0 * stroke - 2.2 * scale - key;
+        let pitch = (room / 5.0).round().max(key + 1.0);
+        let most = if 5.0 * pitch <= room + 0.5 { 6 } else { 5 };
+        for (row, count) in [(0.29, most), (0.49, most - 1)] {
+            let cy = snap(row * h, key);
+            for i in 0..count {
+                let cx = snap(w / 2.0 + (i as f32 - (count - 1) as f32 / 2.0) * pitch, key);
+                solids.push(((cx, cy), (key / 2.0, key / 2.0), 0.3 * scale));
+            }
+        }
+        let bar = (0.19 * h).max(2.2 * scale) / 2.0;
+        let center = (w / 2.0, 0.73 * h);
+        solids.push((center, (0.21 * w, bar), bar));
+        let ring = (bar * 0.55).max(0.5 * scale);
+        green = (center, (0.21 * w - (bar - ring), ring), ring);
+    } else {
+        solids.push(((w / 2.0, 0.155 * h), (stroke / 2.0, 0.155 * h), 0.0));
+        solids.push(((w / 2.0, 0.355 * h), (0.14 * w, 0.163 * h), w));
+        let half = (0.05 * w).max(0.55 * scale);
+        green = ((w / 2.0, 0.353 * h), (half, 0.101 * h), half);
+    }
+    let cells = (0..width * height)
+        .map(|i| {
+            let (x, y) = ((i % width) as f32 + 0.5, (i / width) as f32 + 0.5);
+            let ring = fill(rounded_box(x, y, body.0, body.1, body.2).abs() - stroke / 2.0);
+            let text = solids.iter().map(|s| fill(rounded_box(x, y, s.0, s.1, s.2))).fold(ring, f32::max);
+            let wheel = fill(rounded_box(x, y, green.0, green.1, green.2));
+            ((text * 255.0).round() as u8, (wheel * 255.0).round() as u8)
+        })
+        .collect();
+    Mark { width, height, cells }
+}
+
+fn over(top: [u8; 3], top_alpha: u32, bottom: [u8; 3], bottom_alpha: u32) -> ([u8; 3], u32) {
+    let bottom_alpha = bottom_alpha * (255 - top_alpha) / 255;
+    let alpha = top_alpha + bottom_alpha;
+    if alpha == 0 {
+        return (bottom, 0);
+    }
+    (std::array::from_fn(|i| ((top[i] as u32 * top_alpha + bottom[i] as u32 * bottom_alpha) / alpha) as u8), alpha)
+}
+
 fn layout(widths: &[(i32, i32, i32)], dpi: u32) -> (Vec<[i32; 4]>, i32) {
     if widths.is_empty() {
         return (Vec::new(), 0);
@@ -135,7 +211,7 @@ fn covers(window: Rect, monitor: Rect) -> bool {
 
 #[cfg(windows)]
 mod imp {
-    use super::{coverage, covers, highlight, highlight_rect, label, layout, pixel, place, rgb, scaled, text_rgb, tooltip, Reading, Rect};
+    use super::{coverage, covers, highlight, highlight_rect, label, layout, mark, over, pixel, place, rgb, scaled, text_rgb, tooltip, Reading, Rect, GREEN};
     use std::cell::Cell;
     use std::ptr::{null, null_mut};
     use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -428,21 +504,20 @@ mod imp {
         let light = crate::tray::light_taskbar();
         let screen = GetDC(null_mut());
         let dc = CreateCompatibleDC(screen);
+        let marks = [mark(false, dpi), mark(true, dpi)];
         let fonts = [
-            font(scaled(16, dpi), "Segoe MDL2 Assets", FW_NORMAL),
             font(scaled(12, dpi), "Segoe UI", FW_SEMIBOLD),
             font(scaled(12, dpi), "Segoe MDL2 Assets", FW_NORMAL),
         ];
         let old_font = SelectObject(dc, fonts[0] as HGDIOBJ);
-        let texts: Vec<[Vec<u16>; 3]> = readings
+        let texts: Vec<[Vec<u16>; 2]> = readings
             .iter()
             .map(|r| {
-                let glyph = if r.keyboard { "\u{E765}" } else { "\u{E962}" };
                 let bolt = if r.charging { "\u{E945}" } else { "" };
-                [glyph.encode_utf16().collect(), label(r).encode_utf16().collect(), bolt.encode_utf16().collect()]
+                [label(r).encode_utf16().collect(), bolt.encode_utf16().collect()]
             })
             .collect();
-        let sizes: Vec<[SIZE; 3]> = texts
+        let sizes: Vec<[SIZE; 2]> = texts
             .iter()
             .map(|t| {
                 std::array::from_fn(|i| {
@@ -451,7 +526,7 @@ mod imp {
                 })
             })
             .collect();
-        let widths: Vec<(i32, i32, i32)> = sizes.iter().map(|s| (s[0].cx, s[1].cx, s[2].cx)).collect();
+        let widths: Vec<(i32, i32, i32)> = readings.iter().zip(&sizes).map(|(r, s)| (marks[r.keyboard as usize].width, s[0].cx, s[1].cx)).collect();
         let (slots, width) = layout(&widths, dpi);
         let placed = place(bar, buttons, notify, monitor, width);
         let mut shown = false;
@@ -471,12 +546,21 @@ mod imp {
                 pixels.fill(0);
                 SetBkMode(dc, TRANSPARENT as i32);
                 SetTextColor(dc, 0x00FF_FFFF);
-                for ((text, size), slot) in texts.iter().zip(&sizes).zip(&slots) {
-                    let top = (height - size[1].cy) / 2;
-                    let rows = [(height - size[0].cy) / 2, top, top + (size[1].cy - size[2].cy) / 2];
-                    for i in 0..3 {
+                let mut layer = vec![(0u8, 0u8); pixels.len()];
+                for (((r, text), size), slot) in readings.iter().zip(&texts).zip(&sizes).zip(&slots) {
+                    let top = (height - size[0].cy) / 2;
+                    let rows = [top, top + (size[0].cy - size[1].cy) / 2];
+                    for i in 0..2 {
                         SelectObject(dc, fonts[i] as HGDIOBJ);
-                        TextOutW(dc, slot[i], rows[i], text[i].as_ptr(), text[i].len() as i32);
+                        TextOutW(dc, slot[i + 1], rows[i], text[i].as_ptr(), text[i].len() as i32);
+                    }
+                    let m = &marks[r.keyboard as usize];
+                    let top = (height - m.height) / 2;
+                    for (j, &cell) in m.cells.iter().enumerate() {
+                        let (x, y) = (slot[0] + j as i32 % m.width, top + j as i32 / m.width);
+                        if (0..width).contains(&x) && (0..height).contains(&y) {
+                            layer[(y * width + x) as usize] = cell;
+                        }
                     }
                 }
                 GdiFlush();
@@ -494,7 +578,9 @@ mod imp {
                 for (i, p) in pixels.iter_mut().enumerate() {
                     let (x, y) = (i as i32 % width, i as i32 / width);
                     let under = if hover { strength * coverage(x, y, area, scaled(4, dpi)) / 255 } else { 0 };
-                    *p = pixel(row[x as usize], (*p >> 8) & 0xFF, shade, under);
+                    let (text, green) = layer[i];
+                    let (color, alpha) = over(GREEN, green as u32, row[x as usize], ((*p >> 8) & 0xFF).max(text as u32));
+                    *p = pixel(color, alpha, shade, under);
                 }
                 let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
                 let origin = POINT { x: 0, y: 0 };
@@ -606,6 +692,101 @@ mod tests {
         assert_eq!(pixel([255, 255, 255], 0, [255, 255, 255], 32), 0x2020_2020);
         assert_eq!(pixel([239, 68, 68], 255, [255, 255, 255], 32), 0xFFEF_4444);
         assert_eq!(pixel([0, 0, 0], 128, [255, 255, 255], 32), (143 << 24) | 0x000F_0F0F);
+    }
+
+    fn at(m: &Mark, x: i32, y: i32) -> (u8, u8) {
+        m.cells[(y * m.width + x) as usize]
+    }
+
+    #[test]
+    fn mouse_mark_is_a_closed_outline_with_a_line_and_a_green_wheel_in_its_housing() {
+        let m = mark(false, 96);
+        assert_eq!((m.width, m.height), (11, 15));
+        let (cx, cy) = (m.width / 2, m.height / 2);
+        for (x, y) in [(0, cy), (m.width - 1, cy), (cx, 0), (cx, m.height - 1)] {
+            assert!(at(&m, x, y).0 >= 128, "edge {x},{y}");
+        }
+        assert_eq!(at(&m, cx, m.height * 3 / 4), (0, 0));
+        assert_eq!(at(&m, 2, cy), (0, 0));
+        assert!(at(&m, cx, 2).0 >= 200);
+        let greens: Vec<_> = (0..m.width * m.height).filter(|&i| m.cells[i as usize].1 >= 128).collect();
+        assert!(!greens.is_empty());
+        for i in greens {
+            let (x, y) = (i % m.width, i / m.width);
+            assert!((4..=6).contains(&x) && (2..8).contains(&y), "green at {x},{y}");
+            assert!(at(&m, x - 1, y).0 >= 128 || at(&m, x - 1, y).1 >= 128);
+        }
+    }
+
+    #[test]
+    fn keyboard_mark_is_wide_with_key_rows_and_a_green_space_bar() {
+        let m = mark(true, 96);
+        let ratio = m.width as f32 / m.height as f32;
+        assert!((1.45..1.65).contains(&ratio) && m.height <= mark(false, 96).height);
+        let cy = m.height / 2;
+        for (x, y) in [(0, cy), (m.width - 1, cy), (m.width / 2, 0), (m.width / 2, m.height - 1)] {
+            assert!(at(&m, x, y).0 >= 128, "edge {x},{y}");
+        }
+        for row in [(0.29 * m.height as f32) as i32, (0.49 * m.height as f32) as i32] {
+            let line: Vec<bool> = (2..m.width - 2).map(|x| at(&m, x, row).0 >= 128).collect();
+            let keys = line.windows(2).filter(|w| w[1] && !w[0]).count() + line[0] as usize;
+            assert!(keys >= 4, "row {row} has {keys} keys");
+        }
+        let greens: Vec<_> = (0..m.width * m.height).filter(|&i| m.cells[i as usize].1 >= 128).map(|i| i / m.width).collect();
+        assert!(!greens.is_empty() && greens.iter().all(|&y| y > cy));
+    }
+
+    #[test]
+    fn marks_scale_with_dpi() {
+        for keyboard in [false, true] {
+            let sizes: Vec<_> = [96, 120, 144, 192].map(|dpi| mark(keyboard, dpi)).iter().map(|m| (m.width, m.height)).collect();
+            assert!(sizes.windows(2).all(|w| w[1].0 > w[0].0 && w[1].1 > w[0].1));
+            assert_eq!(sizes[3].1, scaled(sizes[0].1, 192));
+        }
+    }
+
+    #[test]
+    fn green_composites_over_the_text_color() {
+        assert_eq!(over(GREEN, 255, [255, 255, 255], 255), (GREEN, 255));
+        assert_eq!(over(GREEN, 0, [28, 28, 28], 200), ([28, 28, 28], 200));
+        assert_eq!(over(GREEN, 0, [1, 2, 3], 0), ([1, 2, 3], 0));
+        let (color, alpha) = over(GREEN, 128, [255, 255, 255], 255);
+        assert_eq!(alpha, 255);
+        assert!(color[0] > GREEN[0] && color[0] < 255);
+    }
+
+    #[test]
+    #[ignore]
+    fn write_marks_preview() {
+        let zoom = 8u32;
+        let tiles: Vec<(Mark, [u8; 3], [u8; 3])> = [false, true]
+            .into_iter()
+            .flat_map(|light| [96, 144, 192].into_iter().flat_map(move |dpi| [false, true].map(|k| (mark(k, dpi), light))))
+            .map(|(m, light)| (m, text_rgb(false, light), if light { [238, 238, 238] } else { [32, 32, 32] }))
+            .collect();
+        let cell = 40 * 9 + 12;
+        let mut image = image::RgbImage::new(cell * 2, cell * 6);
+        for (n, (m, text, back)) in tiles.iter().enumerate() {
+            let (ox, oy) = ((n as u32 % 2) * cell, (n as u32 / 2) * cell);
+            for y in 0..cell {
+                for x in 0..cell {
+                    image.put_pixel(ox + x, oy + y, image::Rgb(*back));
+                }
+            }
+            for (i, &(t, g)) in m.cells.iter().enumerate() {
+                let (x, y) = (i as u32 % m.width as u32, i as u32 / m.width as u32);
+                let (color, alpha) = over(GREEN, g as u32, *text, t as u32);
+                let px = image::Rgb(std::array::from_fn(|c| ((color[c] as u32 * alpha + back[c] as u32 * (255 - alpha)) / 255) as u8));
+                image.put_pixel(ox + 4 + x, oy + 4 + y, px);
+                for dy in 0..zoom {
+                    for dx in 0..zoom {
+                        image.put_pixel(ox + 48 + x * zoom + dx, oy + 4 + y * zoom + dy, px);
+                    }
+                }
+            }
+        }
+        let path = std::env::var("MARKS_PREVIEW").unwrap_or_else(|_| std::env::temp_dir().join("marks-preview.png").display().to_string());
+        image.save(path).unwrap();
     }
 
     #[test]
