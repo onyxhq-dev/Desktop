@@ -852,46 +852,65 @@ fn choose_tray_battery(
     with_battery(open).or_else(|| tiles.iter().position(|(_, connected, has_battery)| *connected && *has_battery))
 }
 
+fn tray_battery_order(tiles: &[(&str, bool, bool)], first: Option<usize>) -> Vec<usize> {
+    first
+        .into_iter()
+        .chain((0..tiles.len()).filter(|&i| tiles[i].1 && tiles[i].2 && Some(i) != first))
+        .collect()
+}
+
 impl AppView {
-    /// Pushes the active mouse's battery readout to the system tray.
+    /// Pushes the battery readout of every connected device to the system tray.
     pub fn refresh_tray_battery(&self) {
         if !self.settings.tray_battery_enabled {
-            crate::tray::set_battery(None);
+            crate::tray::set_battery(Vec::new());
             return;
         }
-        let tiles: Vec<(&str, bool, bool)> = self
+        let all: Vec<(&str, bool, bool)> = self
             .devices
             .tiles
             .iter()
             .map(|t| match &t.status {
-                TileStatus::Connected(r) if !t.keyboard => (t.key.as_str(), true, r.battery.is_some()),
+                TileStatus::Connected(r) => (t.key.as_str(), true, r.battery.is_some()),
                 _ => (t.key.as_str(), false, false),
             })
             .collect();
+        let mice: Vec<(&str, bool, bool)> = all
+            .iter()
+            .zip(&self.devices.tiles)
+            .map(|(&(key, connected, battery), t)| if t.keyboard { (key, false, false) } else { (key, connected, battery) })
+            .collect();
         let active = crate::active_mouse::last_key();
-        let chosen = choose_tray_battery(&tiles, active.as_deref(), self.devices.open.as_deref(), crate::active_mouse::SUPPORTED);
-        let status = chosen.and_then(|i| {
-            let tile = &self.devices.tiles[i];
-            let TileStatus::Connected(r) = &tile.status else { return None };
-            let level = r.battery?;
-            let percent = level.round().clamp(0.0, 100.0) as u8;
-            let samples: Vec<BatterySample> = self
-                .battery
-                .samples
-                .get(&tile.key)
-                .map(|s| s.iter().copied().collect())
-                .unwrap_or_default();
-            Some(crate::tray::BatteryStatus {
-                name: tile.name.clone(),
-                percent,
-                charging: r.charging,
-                theme: self.settings.tray_battery_theme,
-                alert_threshold: self.settings.low_battery_threshold,
-                estimate: tray_estimate(&samples, now_unix(), level, r.charging),
-                light_taskbar: crate::tray::light_taskbar(),
+        let chosen = choose_tray_battery(&mice, active.as_deref(), self.devices.open.as_deref(), crate::active_mouse::SUPPORTED);
+        let light_taskbar = crate::tray::light_taskbar();
+        let statuses = tray_battery_order(&all, chosen)
+            .into_iter()
+            .filter_map(|i| {
+                let tile = &self.devices.tiles[i];
+                let TileStatus::Connected(r) = &tile.status else { return None };
+                let level = r.battery?;
+                let percent = level.round().clamp(0.0, 100.0) as u8;
+                let samples: Vec<BatterySample> = self
+                    .battery
+                    .samples
+                    .get(&tile.key)
+                    .map(|s| s.iter().copied().collect())
+                    .unwrap_or_default();
+                Some((
+                    tile.key.clone(),
+                    crate::tray::BatteryStatus {
+                        name: tile.name.clone(),
+                        percent,
+                        charging: r.charging,
+                        theme: self.settings.tray_battery_theme,
+                        alert_threshold: self.settings.low_battery_threshold,
+                        estimate: tray_estimate(&samples, now_unix(), level, r.charging),
+                        light_taskbar,
+                    },
+                ))
             })
-        });
-        crate::tray::set_battery(status);
+            .collect();
+        crate::tray::set_battery(statuses);
     }
 
     /// Name of the active (or first connected) wireless mouse, for alert previews.
@@ -1465,7 +1484,7 @@ impl AppView {
 mod tests {
     use super::{
         add_calendar_days, build_buckets, choose_tray_battery, compute_battery_insights, format_axis_tick,
-        format_clock_12h, format_duration_short, format_hour_12h, tray_estimate, BatteryLog, BatteryRange,
+        format_clock_12h, format_duration_short, format_hour_12h, tray_battery_order, tray_estimate, BatteryLog, BatteryRange,
         BatterySample, MAX_SAMPLES, REFRESH, RETENTION_SECS,
     };
 
@@ -1499,6 +1518,15 @@ mod tests {
         assert_eq!(choose_tray_battery(&tiles, Some("ulx"), Some("slx"), false), Some(1));
         // Unrecognized active mouse falls back to connected wireless mouse.
         assert_eq!(choose_tray_battery(&tiles, Some("other"), None, true), Some(1));
+    }
+
+    #[test]
+    fn tray_shows_the_chosen_device_first_then_the_rest_in_tile_order() {
+        let tiles = [("slx", true, true), ("wired", true, false), ("kb", true, true), ("gone", false, false), ("ulx", true, true)];
+        assert_eq!(tray_battery_order(&tiles, Some(4)), [4, 0, 2]);
+        assert_eq!(tray_battery_order(&tiles, Some(0)), [0, 2, 4]);
+        assert_eq!(tray_battery_order(&tiles, None), [0, 2, 4]);
+        assert!(tray_battery_order(&[("wired", true, false)], None).is_empty());
     }
 
     #[test]

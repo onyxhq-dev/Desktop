@@ -85,12 +85,12 @@ pub(crate) fn format_tooltip(status: Option<&BatteryStatus>) -> String {
     }
 }
 
-pub(crate) fn format_menu_status(status: Option<&BatteryStatus>) -> String {
-    match status {
-        Some(b) if b.charging => format!("{} · {}% (Charging)", b.name, b.percent),
-        Some(b) => format!("{} · {}%", b.name, b.percent),
-        None => "OpenMouse Desktop".to_string(),
-    }
+pub(crate) fn format_menu_status<'a>(statuses: impl IntoIterator<Item = &'a BatteryStatus>) -> String {
+    let lines: Vec<String> = statuses
+        .into_iter()
+        .map(|b| if b.charging { format!("{} · {}% (Charging)", b.name, b.percent) } else { format!("{} · {}%", b.name, b.percent) })
+        .collect();
+    if lines.is_empty() { "OpenMouse Desktop".to_string() } else { lines.join(", ") }
 }
 
 /// Renders a crisp 32x32 RGBA tray battery icon in the chosen [`TrayBatteryTheme`].
@@ -130,8 +130,19 @@ static PIN_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static PIN_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(windows)]
+static PINNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+fn repin() {
+    if PINNED.load(std::sync::atomic::Ordering::SeqCst) {
+        pin(true);
+    }
+}
+
+#[cfg(windows)]
 pub fn pin(on: bool) {
     use std::sync::atomic::Ordering;
+    PINNED.store(on, Ordering::SeqCst);
     let request = PIN_REQUEST.fetch_add(1, Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
         for _ in 0..15 {
@@ -161,7 +172,8 @@ fn set_promoted(on: bool) -> bool {
     for name in root.enum_keys().flatten() {
         let Ok(key) = root.open_subkey_with_flags(&name, KEY_READ | KEY_WRITE) else { continue };
         let path: String = key.get_value("ExecutablePath").unwrap_or_default();
-        if same_exe(&path, &exe) && key.set_value("IsPromoted", &u32::from(on)).is_ok() {
+        let promoted = key.get_value::<u32, _>("IsPromoted").ok() == Some(u32::from(on));
+        if same_exe(&path, &exe) && !promoted && key.set_value("IsPromoted", &u32::from(on)).is_ok() {
             found = true;
         }
     }
@@ -422,19 +434,19 @@ mod linux_imp {
     enum Command {
         Show(Option<String>),
         Quit,
-        Battery(Option<BatteryStatus>),
+        Battery(Vec<BatteryStatus>),
         /// The StatusNotifierWatcher (the panel's tray host) went away or came back.
         TrayHost(bool),
     }
 
     struct LinuxTray {
-        status: Option<BatteryStatus>,
+        statuses: Vec<BatteryStatus>,
         commands: mpsc::UnboundedSender<Command>,
     }
 
     impl LinuxTray {
         fn icon(&self) -> Vec<ksni::Icon> {
-            let icon = if let Some(status) = &self.status {
+            let icon = if let Some(status) = self.statuses.first() {
                 Some(icon_from_rgba(
                     render_battery_rgba(
                         status.percent,
@@ -473,7 +485,7 @@ mod linux_imp {
                 icon_name: String::new(),
                 icon_pixmap: self.icon(),
                 title: "OpenMouse Desktop".into(),
-                description: format_tooltip(self.status.as_ref()),
+                description: format_tooltip(self.statuses.first()),
             }
         }
 
@@ -498,7 +510,7 @@ mod linux_imp {
 
             vec![
                 StandardItem {
-                    label: format_menu_status(self.status.as_ref()),
+                    label: format_menu_status(&self.statuses),
                     enabled: false,
                     ..Default::default()
                 }
@@ -556,9 +568,9 @@ mod linux_imp {
         });
     }
 
-    pub fn set_battery(status: Option<BatteryStatus>) {
+    pub fn set_battery(statuses: Vec<(String, BatteryStatus)>) {
         if let Some(commands) = COMMANDS.get() {
-            let _ = commands.unbounded_send(Command::Battery(status));
+            let _ = commands.unbounded_send(Command::Battery(statuses.into_iter().map(|(_, b)| b).collect()));
         }
     }
 
@@ -584,7 +596,7 @@ mod linux_imp {
         }
 
         let tray = LinuxTray {
-            status: None,
+            statuses: Vec::new(),
             commands,
         };
 
@@ -660,9 +672,9 @@ mod linux_imp {
                             }
                         });
                     }
-                    Command::Battery(status) => {
+                    Command::Battery(statuses) => {
                         if let Some(handle) = &handle {
-                            let _ = handle.update(|tray| tray.status = status).await;
+                            let _ = handle.update(|tray| tray.statuses = statuses).await;
                         }
                     }
                 }
@@ -687,13 +699,14 @@ mod linux_imp {
 
 #[cfg(any(windows, target_os = "macos"))]
 mod imp {
+    use std::collections::HashMap;
     use std::sync::OnceLock;
 
     use futures::channel::mpsc;
     use futures::StreamExt as _;
     use gpui_kit::{AnyWindowHandle, App, AppContext as _, Window};
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
     use super::{format_menu_status, format_tooltip, render_battery_rgba, BatteryStatus, TrayBatteryTheme};
     use crate::activity::ACTIVITY;
@@ -703,7 +716,7 @@ mod imp {
     enum Command {
         Show,
         Quit,
-        Battery(Option<BatteryStatus>),
+        Battery(Vec<(String, BatteryStatus)>),
     }
 
     #[cfg(windows)]
@@ -824,11 +837,30 @@ mod imp {
         ACTIVITY.set_active(true);
     }
 
-    /// Updates the tray icon, tooltip and menu status with the active mouse's
-    /// battery, or reverts to the default app icon when `None`.
-    pub fn set_battery(status: Option<BatteryStatus>) {
+    /// Shows one tray battery icon per device, the first on the main icon; an
+    /// empty list reverts the main icon to the app icon and removes the rest.
+    pub fn set_battery(statuses: Vec<(String, BatteryStatus)>) {
         if let Some(tx) = COMMANDS.get() {
-            let _ = tx.unbounded_send(Command::Battery(status));
+            let _ = tx.unbounded_send(Command::Battery(statuses));
+        }
+    }
+
+    fn show_battery(tray: &TrayIcon, status: Option<&BatteryStatus>) {
+        let _ = tray.set_tooltip(Some(&format_tooltip(status)));
+        match status {
+            Some(b) => {
+                let _ = tray.set_icon(
+                    battery_icon(b.percent, b.charging, b.theme, b.alert_threshold, b.light_taskbar)
+                        .or_else(platform::icon),
+                );
+                #[cfg(target_os = "macos")]
+                tray.set_title(Some(format!("{}%", b.percent)));
+            }
+            None => {
+                let _ = tray.set_icon(platform::icon());
+                #[cfg(target_os = "macos")]
+                tray.set_title(None::<&str>);
+            }
         }
     }
 
@@ -861,7 +893,7 @@ mod imp {
         let Ok(tray) = TrayIconBuilder::new()
             .with_icon(icon)
             .with_tooltip("OpenMouse Desktop")
-            .with_menu(Box::new(menu))
+            .with_menu(Box::new(menu.clone()))
             .with_menu_on_left_click(false)
             .build()
         else {
@@ -896,7 +928,8 @@ mod imp {
         cx.spawn(async move |cx| {
             let tray = tray;
             let status_item = status_item;
-            let mut last_battery: Option<BatteryStatus> = None;
+            let mut last_battery: Vec<(String, BatteryStatus)> = Vec::new();
+            let mut extras: HashMap<String, (TrayIcon, BatteryStatus)> = HashMap::new();
             while let Some(command) = queue.next().await {
                 match command {
                     Command::Show => {
@@ -906,29 +939,39 @@ mod imp {
                         crate::macro_runner::shutdown();
                         cx.update(|cx| cx.quit());
                     }
-                    Command::Battery(status) => {
-                        if status == last_battery {
+                    Command::Battery(statuses) => {
+                        if statuses == last_battery {
                             continue;
                         }
-                        last_battery = status;
-                        let tooltip = format_tooltip(last_battery.as_ref());
-                        let _ = tray.set_tooltip(Some(&tooltip));
-                        status_item.set_text(format_menu_status(last_battery.as_ref()));
-                        match &last_battery {
-                            Some(b) => {
-                                let _ = tray.set_icon(
-                                    battery_icon(b.percent, b.charging, b.theme, b.alert_threshold, b.light_taskbar)
-                                        .or_else(platform::icon),
-                                );
-                                #[cfg(target_os = "macos")]
-                                tray.set_title(Some(format!("{}%", b.percent)));
+                        let first = statuses.first().map(|(_, b)| b);
+                        if first != last_battery.first().map(|(_, b)| b) {
+                            show_battery(&tray, first);
+                        }
+                        status_item.set_text(format_menu_status(statuses.iter().map(|(_, b)| b)));
+                        let rest = statuses.get(1..).unwrap_or_default();
+                        extras.retain(|key, _| rest.iter().any(|(k, _)| k == key));
+                        for (key, b) in rest {
+                            if let Some((icon, shown)) = extras.get_mut(key) {
+                                if shown != b {
+                                    show_battery(icon, Some(b));
+                                    *shown = b.clone();
+                                }
+                                continue;
                             }
-                            None => {
-                                let _ = tray.set_icon(platform::icon());
-                                #[cfg(target_os = "macos")]
-                                tray.set_title(None::<&str>);
+                            let Some(image) = platform::icon() else { continue };
+                            let built = TrayIconBuilder::new()
+                                .with_icon(image)
+                                .with_menu(Box::new(menu.clone()))
+                                .with_menu_on_left_click(false)
+                                .build();
+                            if let Ok(icon) = built {
+                                show_battery(&icon, Some(b));
+                                extras.insert(key.clone(), (icon, b.clone()));
+                                #[cfg(windows)]
+                                super::repin();
                             }
                         }
+                        last_battery = statuses;
                     }
                 }
             }
@@ -975,7 +1018,7 @@ pub fn show(window: &mut gpui_kit::Window) {
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-pub fn set_battery(_status: Option<BatteryStatus>) {}
+pub fn set_battery(_statuses: Vec<(String, BatteryStatus)>) {}
 
 #[cfg(test)]
 mod tests {
@@ -984,7 +1027,7 @@ mod tests {
     #[test]
     fn tooltip_and_menu_format_battery_and_charging() {
         assert_eq!(format_tooltip(None), "OpenMouse Desktop");
-        assert_eq!(format_menu_status(None), "OpenMouse Desktop");
+        assert_eq!(format_menu_status(&[]), "OpenMouse Desktop");
 
         let status = BatteryStatus {
             name: "Superlight 2".into(),
@@ -996,18 +1039,21 @@ mod tests {
             light_taskbar: false,
         };
         assert_eq!(format_tooltip(Some(&status)), "Superlight 2 - 84%");
-        assert_eq!(format_menu_status(Some(&status)), "Superlight 2 · 84%");
+        assert_eq!(format_menu_status([&status]), "Superlight 2 · 84%");
 
         let charging = BatteryStatus { charging: true, ..status.clone() };
         assert_eq!(format_tooltip(Some(&charging)), "Superlight 2 - 84% (Charging)");
-        assert_eq!(format_menu_status(Some(&charging)), "Superlight 2 · 84% (Charging)");
+        assert_eq!(format_menu_status([&charging]), "Superlight 2 · 84% (Charging)");
 
         let draining = BatteryStatus { estimate: Some("about 12h 30m left".into()), ..status.clone() };
         assert_eq!(format_tooltip(Some(&draining)), "Superlight 2 - 84% - about 12h 30m left");
-        assert_eq!(format_menu_status(Some(&draining)), "Superlight 2 · 84%");
+        assert_eq!(format_menu_status([&draining]), "Superlight 2 · 84%");
 
-        let filling = BatteryStatus { charging: true, estimate: Some("full in 40m".into()), ..status };
+        let filling = BatteryStatus { charging: true, estimate: Some("full in 40m".into()), ..status.clone() };
         assert_eq!(format_tooltip(Some(&filling)), "Superlight 2 - 84% (Charging) - full in 40m");
+
+        let keyboard = BatteryStatus { name: "K3".into(), percent: 60, ..status.clone() };
+        assert_eq!(format_menu_status([&status, &charging, &keyboard]), "Superlight 2 · 84%, Superlight 2 · 84% (Charging), K3 · 60%");
     }
 
     #[test]
