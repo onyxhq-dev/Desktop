@@ -86,6 +86,7 @@ fn coverage(x: i32, y: i32, area: Rect, radius: i32) -> u32 {
     if x < area.left || x >= area.right || y < area.top || y >= area.bottom {
         return 0;
     }
+    let radius = radius.min((area.right - area.left) / 2).min((area.bottom - area.top) / 2);
     let (px, py, r) = (x as f32 + 0.5, y as f32 + 0.5, radius as f32);
     let cx = px.clamp(area.left as f32 + r, area.right as f32 - r);
     let cy = py.clamp(area.top as f32 + r, area.bottom as f32 - r);
