@@ -112,6 +112,7 @@ mod imp {
 
     thread_local! {
         static WINDOW: Cell<usize> = const { Cell::new(0) };
+        static LAST: std::cell::RefCell<Option<(Vec<Reading>, [Rect; 4], u32, bool)>> = const { std::cell::RefCell::new(None) };
     }
 
     fn lock() -> MutexGuard<'static, Shared> {
@@ -182,7 +183,7 @@ mod imp {
                 0,
                 WINEVENT_OUTOFCONTEXT,
             );
-            tick(hwnd);
+            tick(hwnd, true);
             let mut message = MSG::default();
             while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
                 TranslateMessage(&message);
@@ -204,7 +205,7 @@ mod imp {
     unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         match message {
             WM_TIMER | WM_REFRESH => {
-                tick(hwnd);
+                tick(hwnd, message == WM_REFRESH);
                 0
             }
             WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
@@ -233,7 +234,7 @@ mod imp {
         names.contains(&class.as_str())
     }
 
-    unsafe fn tick(hwnd: HWND) {
+    unsafe fn tick(hwnd: HWND, force: bool) {
         let readings = {
             let mut shared = lock();
             if shared.readings.is_empty() {
@@ -248,9 +249,17 @@ mod imp {
             DestroyWindow(hwnd);
             return;
         };
-        if !draw(hwnd, &readings) {
+        let key = geometry().map(|(taskbar, bar, buttons, notify, monitor)| {
+            (readings.clone(), [bar, buttons, notify, monitor], GetDpiForWindow(taskbar), crate::tray::light_taskbar())
+        });
+        if !force && key.is_some() && LAST.with(|last| *last.borrow() == key) {
+            return;
+        }
+        let shown = draw(hwnd, &readings);
+        if !shown {
             ShowWindow(hwnd, SW_HIDE);
         }
+        LAST.with(|last| *last.borrow_mut() = if shown { key } else { None });
     }
 
     unsafe fn geometry() -> Option<(HWND, Rect, Rect, Rect, Rect)> {
