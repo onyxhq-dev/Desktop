@@ -70,6 +70,7 @@ pub struct BatteryStatus {
     pub alert_threshold: u8,
     pub estimate: Option<String>,
     pub light_taskbar: bool,
+    pub keyboard: bool,
 }
 
 pub(crate) fn format_tooltip(status: Option<&BatteryStatus>) -> String {
@@ -845,6 +846,12 @@ mod imp {
         }
     }
 
+    pub fn request_show() {
+        if let Some(tx) = COMMANDS.get() {
+            let _ = tx.unbounded_send(Command::Show);
+        }
+    }
+
     fn show_battery(tray: &TrayIcon, status: Option<&BatteryStatus>) {
         let _ = tray.set_tooltip(Some(&format_tooltip(status)));
         match status {
@@ -989,7 +996,7 @@ mod imp {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-pub use imp::{hide, install, set_battery, show};
+pub use imp::{hide, install, request_show, set_battery, show};
 
 #[cfg(target_os = "linux")]
 pub use linux_imp::{hide, install, request_show, set_battery};
@@ -1037,6 +1044,7 @@ mod tests {
             alert_threshold: 15,
             estimate: None,
             light_taskbar: false,
+            keyboard: false,
         };
         assert_eq!(format_tooltip(Some(&status)), "Superlight 2 - 84%");
         assert_eq!(format_menu_status([&status]), "Superlight 2 · 84%");

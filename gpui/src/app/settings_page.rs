@@ -174,6 +174,9 @@ impl AppView {
                 } else if switch_id == "tray-battery-switch" {
                     this.settings.tray_battery_enabled = *enabled;
                     this.refresh_tray_battery();
+                } else if switch_id == "taskbar-battery-switch" {
+                    this.settings.taskbar_battery = *enabled;
+                    this.refresh_tray_battery();
                 } else if switch_id == "tray-pin-switch" {
                     this.settings.tray_pinned = *enabled;
                     crate::tray::pin(*enabled);
@@ -439,6 +442,14 @@ impl AppView {
             cx,
         ));
         if cfg!(windows) {
+            card = card.child(settings_divider(cx)).child(self.render_switch_row(
+                "taskbar-battery-switch",
+                IconName::BatteryFull,
+                "Show batteries on the taskbar",
+                "Show each device's battery level on the taskbar, left of the ^ arrow.",
+                self.settings.taskbar_battery,
+                cx,
+            ));
             card = card.child(settings_divider(cx)).child(self.render_switch_row(
                 "tray-pin-switch",
                 IconName::Pin,

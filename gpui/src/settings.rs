@@ -143,6 +143,8 @@ struct StoredSettings {
     tray_battery_theme: String,
     #[serde(default)]
     tray_pinned: bool,
+    #[serde(default)]
+    taskbar_battery: bool,
     /// Show an on-screen warning when a wireless mouse drops below the threshold.
     #[serde(default = "default_true")]
     low_battery_alert: bool,
@@ -222,6 +224,7 @@ impl Default for StoredSettings {
             tray_battery_enabled: true,
             tray_battery_theme: default_tray_battery_theme(),
             tray_pinned: false,
+            taskbar_battery: false,
             low_battery_alert: true,
             full_charge_alert: true,
             low_battery_threshold: default_low_battery_threshold(),
@@ -276,6 +279,7 @@ pub struct Settings {
     pub tray_battery_enabled: bool,
     pub tray_battery_theme: TrayBatteryTheme,
     pub tray_pinned: bool,
+    pub taskbar_battery: bool,
     pub low_battery_alert: bool,
     pub full_charge_alert: bool,
     pub low_battery_threshold: u8,
@@ -371,6 +375,7 @@ impl Settings {
             tray_battery_enabled: stored.tray_battery_enabled,
             tray_battery_theme: TrayBatteryTheme::parse(&stored.tray_battery_theme),
             tray_pinned: stored.tray_pinned,
+            taskbar_battery: stored.taskbar_battery,
             low_battery_alert: stored.low_battery_alert,
             full_charge_alert: stored.full_charge_alert,
             low_battery_threshold: stored.low_battery_threshold.clamp(5, 50),
@@ -421,6 +426,7 @@ impl Settings {
             tray_battery_enabled: self.tray_battery_enabled,
             tray_battery_theme: self.tray_battery_theme.as_str().to_string(),
             tray_pinned: self.tray_pinned,
+            taskbar_battery: self.taskbar_battery,
             low_battery_alert: self.low_battery_alert,
             full_charge_alert: self.full_charge_alert,
             low_battery_threshold: self.low_battery_threshold,

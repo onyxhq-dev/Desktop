@@ -21,6 +21,7 @@ pub mod overlay;
 pub mod presence_text;
 pub mod proc;
 pub mod tray;
+pub mod taskbar_widget;
 pub mod profiles;
 pub mod settings;
 pub mod single_instance;

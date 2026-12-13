@@ -859,8 +859,9 @@ fn tray_battery_order(tiles: &[(&str, bool, bool)]) -> Vec<usize> {
 impl AppView {
     /// Pushes the battery readout of every connected device to the system tray.
     pub fn refresh_tray_battery(&self) {
-        if !self.settings.tray_battery_enabled {
+        if !self.settings.tray_battery_enabled && !self.settings.taskbar_battery {
             crate::tray::set_battery(Vec::new());
+            crate::taskbar_widget::show(&[]);
             return;
         }
         let all: Vec<(&str, bool, bool)> = self
@@ -873,7 +874,7 @@ impl AppView {
             })
             .collect();
         let light_taskbar = crate::tray::light_taskbar();
-        let statuses = tray_battery_order(&all)
+        let statuses: Vec<(String, crate::tray::BatteryStatus)> = tray_battery_order(&all)
             .into_iter()
             .filter_map(|i| {
                 let tile = &self.devices.tiles[i];
@@ -896,11 +897,13 @@ impl AppView {
                         alert_threshold: self.settings.low_battery_threshold,
                         estimate: tray_estimate(&samples, now_unix(), level, r.charging),
                         light_taskbar,
+                        keyboard: tile.keyboard,
                     },
                 ))
             })
             .collect();
-        crate::tray::set_battery(statuses);
+        crate::taskbar_widget::show(if self.settings.taskbar_battery { &statuses } else { &[] });
+        crate::tray::set_battery(if self.settings.tray_battery_enabled { statuses } else { Vec::new() });
     }
 
     /// Name of the active (or first connected) wireless mouse, for alert previews.
