@@ -8,7 +8,7 @@ struct Reading {
     charging: bool,
     keyboard: bool,
     low: bool,
-    tooltip: String,
+    name: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,13 +34,21 @@ fn readings(statuses: &[(String, BatteryStatus)]) -> Vec<Reading> {
             charging: b.charging,
             keyboard: b.keyboard,
             low: !b.charging && b.percent <= b.alert_threshold,
-            tooltip: crate::tray::format_tooltip(Some(b)),
+            name: b.name.clone(),
         })
         .collect()
 }
 
 fn label(reading: &Reading) -> String {
     format!("{}%", reading.percent)
+}
+
+fn tooltip(readings: &[Reading]) -> String {
+    readings
+        .iter()
+        .map(|r| format!("{}: {}%{}", r.name, r.percent, if r.charging { " (Charging)" } else { "" }))
+        .collect::<Vec<_>>()
+        .join("\r\n")
 }
 
 fn text_rgb(low: bool, light: bool) -> [u8; 3] {
@@ -61,8 +69,33 @@ fn rgb(color: [u8; 4]) -> [u8; 3] {
     [color[0], color[1], color[2]]
 }
 
-fn bar_fill(width: i32, percent: u8) -> i32 {
-    (width * percent.min(100) as i32 + 50) / 100
+fn highlight(light: bool) -> ([u8; 3], u32) {
+    if light {
+        ([0, 0, 0], 20)
+    } else {
+        ([255, 255, 255], 32)
+    }
+}
+
+fn highlight_rect(width: i32, height: i32, dpi: u32) -> Rect {
+    let (x, y) = (scaled(2, dpi), scaled(4, dpi));
+    Rect { left: x, top: y, right: width - x, bottom: height - y }
+}
+
+fn coverage(x: i32, y: i32, area: Rect, radius: i32) -> u32 {
+    if x < area.left || x >= area.right || y < area.top || y >= area.bottom {
+        return 0;
+    }
+    let (px, py, r) = (x as f32 + 0.5, y as f32 + 0.5, radius as f32);
+    let cx = px.clamp(area.left as f32 + r, area.right as f32 - r);
+    let cy = py.clamp(area.top as f32 + r, area.bottom as f32 - r);
+    ((r + 0.5 - (px - cx).hypot(py - cy)).clamp(0.0, 1.0) * 255.0).round() as u32
+}
+
+fn pixel(color: [u8; 3], alpha: u32, shade: [u8; 3], under: u32) -> u32 {
+    let under = under * (255 - alpha) / 255;
+    let [red, green, blue] = std::array::from_fn(|i| (color[i] as u32 * alpha + shade[i] as u32 * under) / 255);
+    ((alpha + under).max(1) << 24) | (red << 16) | (green << 8) | blue
 }
 
 fn layout(widths: &[(i32, i32, i32)], dpi: u32) -> (Vec<[i32; 4]>, i32) {
@@ -84,10 +117,6 @@ fn layout(widths: &[(i32, i32, i32)], dpi: u32) -> (Vec<[i32; 4]>, i32) {
     (slots, x - between + pad)
 }
 
-fn tool_rect(slot: [i32; 4], height: i32) -> Rect {
-    Rect { left: slot[0], top: 0, right: slot[3], bottom: height }
-}
-
 fn place(taskbar: Rect, buttons: Rect, notify: Rect, monitor: Rect, width: i32) -> Option<Rect> {
     let height = taskbar.bottom - taskbar.top;
     let at_bottom = taskbar.bottom == monitor.bottom
@@ -105,7 +134,7 @@ fn covers(window: Rect, monitor: Rect) -> bool {
 
 #[cfg(windows)]
 mod imp {
-    use super::{bar_fill, covers, label, layout, place, rgb, scaled, text_rgb, tool_rect, Reading, Rect};
+    use super::{coverage, covers, highlight, highlight_rect, label, layout, pixel, place, rgb, scaled, text_rgb, tooltip, Reading, Rect};
     use std::cell::Cell;
     use std::ptr::{null, null_mut};
     use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -115,6 +144,7 @@ mod imp {
     use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
     use windows_sys::Win32::UI::Controls::*;
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     struct Shared {
@@ -130,7 +160,8 @@ mod imp {
     thread_local! {
         static WINDOW: Cell<usize> = const { Cell::new(0) };
         static TIP: Cell<usize> = const { Cell::new(0) };
-        static TOOLS: Cell<usize> = const { Cell::new(0) };
+        static TOOL: Cell<bool> = const { Cell::new(false) };
+        static HOVER: Cell<bool> = const { Cell::new(false) };
         static LAST: std::cell::RefCell<Option<(Vec<Reading>, [Rect; 4], u32, bool)>> = const { std::cell::RefCell::new(None) };
     }
 
@@ -209,6 +240,7 @@ mod imp {
                 null(),
             );
             TIP.with(|t| t.set(tip as usize));
+            SendMessageW(tip, TTM_SETMAXTIPWIDTH, 0, 4096);
             SetTimer(hwnd, TICK, 250, None);
             let hook = SetWinEventHook(
                 EVENT_SYSTEM_FOREGROUND,
@@ -245,6 +277,19 @@ mod imp {
                 0
             }
             WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+            WM_MOUSEMOVE => {
+                if !HOVER.with(|h| h.replace(true)) {
+                    let mut track = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                    TrackMouseEvent(&mut track);
+                    tick(hwnd, true);
+                }
+                0
+            }
+            WM_MOUSELEAVE => {
+                HOVER.with(|h| h.set(false));
+                tick(hwnd, true);
+                0
+            }
             WM_LBUTTONUP => {
                 crate::tray::request_show();
                 0
@@ -328,13 +373,13 @@ mod imp {
         Some((taskbar, bar, buttons, rect_of(notify)?, monitor))
     }
 
-    unsafe fn font(height: i32, face: &str) -> HFONT {
+    unsafe fn font(height: i32, face: &str, weight: u32) -> HFONT {
         CreateFontW(
             -height,
             0,
             0,
             0,
-            FW_NORMAL as i32,
+            weight as i32,
             0,
             0,
             0,
@@ -353,24 +398,27 @@ mod imp {
         size
     }
 
-    unsafe fn retool(hwnd: HWND, readings: &[Reading], slots: &[[i32; 4]], height: i32) {
+    unsafe fn retool(hwnd: HWND, text: &str, width: i32, height: i32) {
         let tip = TIP.with(Cell::get) as HWND;
         if tip.is_null() {
             return;
         }
-        let mut info = TTTOOLINFOW { cbSize: std::mem::offset_of!(TTTOOLINFOW, lpReserved) as u32, uFlags: TTF_SUBCLASS, hwnd, ..Default::default() };
-        for id in 0..TOOLS.with(|t| t.replace(readings.len())) {
-            info.uId = id;
-            SendMessageW(tip, TTM_DELTOOLW, 0, &info as *const _ as LPARAM);
-        }
-        for (id, (reading, slot)) in readings.iter().zip(slots).enumerate() {
-            let mut text = wide(&reading.tooltip);
-            let r = tool_rect(*slot, height);
-            info.uId = id;
-            info.rect = RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
-            info.lpszText = text.as_mut_ptr();
-            SendMessageW(tip, TTM_ADDTOOLW, 0, &info as *const _ as LPARAM);
-        }
+        let mut text = wide(text);
+        let info = TTTOOLINFOW {
+            cbSize: std::mem::offset_of!(TTTOOLINFOW, lpReserved) as u32,
+            uFlags: TTF_SUBCLASS,
+            hwnd,
+            rect: RECT { left: 0, top: 0, right: width, bottom: height },
+            lpszText: text.as_mut_ptr(),
+            ..Default::default()
+        };
+        let message = if TOOL.with(|t| t.replace(true)) {
+            SendMessageW(tip, TTM_NEWTOOLRECTW, 0, &info as *const _ as LPARAM);
+            TTM_UPDATETIPTEXTW
+        } else {
+            TTM_ADDTOOLW
+        };
+        SendMessageW(tip, message, 0, &info as *const _ as LPARAM);
     }
 
     unsafe fn draw(hwnd: HWND, readings: &[Reading]) -> bool {
@@ -379,7 +427,11 @@ mod imp {
         let light = crate::tray::light_taskbar();
         let screen = GetDC(null_mut());
         let dc = CreateCompatibleDC(screen);
-        let fonts = [font(scaled(16, dpi), "Segoe MDL2 Assets"), font(scaled(12, dpi), "Segoe UI"), font(scaled(12, dpi), "Segoe MDL2 Assets")];
+        let fonts = [
+            font(scaled(16, dpi), "Segoe MDL2 Assets", FW_NORMAL),
+            font(scaled(12, dpi), "Segoe UI", FW_SEMIBOLD),
+            font(scaled(12, dpi), "Segoe MDL2 Assets", FW_NORMAL),
+        ];
         let old_font = SelectObject(dc, fonts[0] as HGDIOBJ);
         let texts: Vec<[Vec<u16>; 3]> = readings
             .iter()
@@ -418,10 +470,8 @@ mod imp {
                 pixels.fill(0);
                 SetBkMode(dc, TRANSPARENT as i32);
                 SetTextColor(dc, 0x00FF_FFFF);
-                let thickness = scaled(2, dpi);
-                let text_top = |size: &[SIZE; 3]| (height - size[1].cy - thickness) / 2;
                 for ((text, size), slot) in texts.iter().zip(&sizes).zip(&slots) {
-                    let top = text_top(size);
+                    let top = (height - size[1].cy) / 2;
                     let rows = [(height - size[0].cy) / 2, top, top + (size[1].cy - size[2].cy) / 2];
                     for i in 0..3 {
                         SelectObject(dc, fonts[i] as HGDIOBJ);
@@ -437,28 +487,13 @@ mod imp {
                     }
                     row[span(slot[2], slot[3])].fill(rgb(crate::tray::level_color(r.percent, true)));
                 }
-                let paint = |color: [u8; 3], alpha: u32| {
-                    let [red, green, blue] = color.map(|c| c as u32 * alpha / 255);
-                    (alpha.max(1) << 24) | (red << 16) | (green << 8) | blue
-                };
-                for (i, pixel) in pixels.iter_mut().enumerate() {
-                    *pixel = paint(row[i % width as usize], (*pixel >> 8) & 0xFF);
-                }
-                for ((r, slot), size) in readings.iter().zip(&slots).zip(&sizes) {
-                    let top = text_top(size) + size[1].cy;
-                    let filled = bar_fill(size[1].cx, r.percent);
-                    let level = rgb(crate::tray::level_color(r.percent, r.charging));
-                    for y in top.max(0)..(top + thickness).min(height) {
-                        for dx in 0..size[1].cx {
-                            let x = slot[1] + dx;
-                            if !(0..width).contains(&x) {
-                                continue;
-                            }
-                            let (color, alpha) = if dx < filled { (level, 255) } else { (text_rgb(false, light), 72) };
-                            let alpha = if dx == 0 || dx == size[1].cx - 1 { alpha / 2 } else { alpha };
-                            pixels[(y * width + x) as usize] = paint(color, alpha);
-                        }
-                    }
+                let (shade, strength) = highlight(light);
+                let area = highlight_rect(width, height, dpi);
+                let hover = HOVER.with(Cell::get);
+                for (i, p) in pixels.iter_mut().enumerate() {
+                    let (x, y) = (i as i32 % width, i as i32 / width);
+                    let under = if hover { strength * coverage(x, y, area, scaled(4, dpi)) / 255 } else { 0 };
+                    *p = pixel(row[x as usize], (*p >> 8) & 0xFF, shade, under);
                 }
                 let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
                 let origin = POINT { x: 0, y: 0 };
@@ -467,7 +502,7 @@ mod imp {
                 shown = UpdateLayeredWindow(hwnd, screen, &position, &size, dc, &origin, 0, &blend, ULW_ALPHA) != 0;
                 if shown {
                     SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                    retool(hwnd, readings, &slots, height);
+                    retool(hwnd, &tooltip(readings), width, height);
                 }
                 SelectObject(dc, old_bitmap);
             }
@@ -507,34 +542,28 @@ mod tests {
     }
 
     #[test]
-    fn readings_keep_order_kind_and_flag_low_only_when_draining() {
+    fn readings_keep_order_kind_name_and_flag_low_only_when_draining() {
         let got = readings(&[status(93, false, false), status(20, false, true), status(10, true, false)]);
         assert_eq!(
             got,
             [
-                Reading { percent: 93, charging: false, keyboard: false, low: false, tooltip: "Device - 93%".into() },
-                Reading { percent: 20, charging: false, keyboard: true, low: true, tooltip: "Device - 20%".into() },
-                Reading { percent: 10, charging: true, keyboard: false, low: false, tooltip: "Device - 10% (Charging)".into() },
+                Reading { percent: 93, charging: false, keyboard: false, low: false, name: "Device".into() },
+                Reading { percent: 20, charging: false, keyboard: true, low: true, name: "Device".into() },
+                Reading { percent: 10, charging: true, keyboard: false, low: false, name: "Device".into() },
             ]
         );
         assert!(readings(&[]).is_empty());
-        let mut estimated = status(42, false, true);
-        estimated.1.estimate = Some("about 9h left".into());
-        assert_eq!(readings(&[estimated.clone()])[0].tooltip, crate::tray::format_tooltip(Some(&estimated.1)));
-        assert_eq!(readings(&[estimated])[0].tooltip, "Device - 42% - about 9h left");
     }
 
     #[test]
-    fn bar_fills_by_percent_in_the_level_color() {
-        assert_eq!(bar_fill(30, 0), 0);
-        assert_eq!(bar_fill(30, 42), 13);
-        assert_eq!(bar_fill(30, 100), 30);
-        assert_eq!(bar_fill(30, 250), 30);
-        assert_eq!(rgb(crate::tray::level_color(51, false)), [34, 197, 94]);
-        assert_eq!(rgb(crate::tray::level_color(50, false)), [245, 158, 11]);
-        assert_eq!(rgb(crate::tray::level_color(21, false)), [245, 158, 11]);
-        assert_eq!(rgb(crate::tray::level_color(20, false)), [239, 68, 68]);
-        assert_eq!(rgb(crate::tray::level_color(20, true)), [52, 211, 153]);
+    fn tooltip_lists_every_device_in_order_with_charging() {
+        let mut headset = status(10, false, false);
+        headset.1.name = "EDIFIER WH950NB".into();
+        let mut mouse = status(53, true, false);
+        mouse.1.name = "Razer DeathAdder V3 Pro".into();
+        assert_eq!(tooltip(&readings(&[headset, mouse])), "EDIFIER WH950NB: 10%\r\nRazer DeathAdder V3 Pro: 53% (Charging)");
+        assert_eq!(tooltip(&readings(&[status(7, false, true)])), "Device: 7%");
+        assert_eq!(tooltip(&[]), "");
     }
 
     #[test]
@@ -552,11 +581,30 @@ mod tests {
         let (slots, width) = layout(&[(16, 24, 0), (16, 30, 10)], 96);
         assert_eq!(slots, [[8, 28, 52, 52], [70, 90, 122, 132]]);
         assert_eq!(width, 132 + 8);
-        assert_eq!(tool_rect(slots[0], 48), Rect { left: 8, top: 0, right: 52, bottom: 48 });
-        assert_eq!(tool_rect(slots[1], 48), Rect { left: 70, top: 0, right: 132, bottom: 48 });
+        let area = highlight_rect(width, 48, 96);
+        assert_eq!(area, Rect { left: 2, top: 4, right: 138, bottom: 44 });
+        assert!(area.left < slots[0][0] && area.right > slots[1][3]);
+        assert_eq!(highlight_rect(70, 72, 144), Rect { left: 3, top: 6, right: 67, bottom: 66 });
         let (slots, width) = layout(&[(16, 24, 0)], 144);
         assert_eq!(slots, [[12, 34, 58, 58]]);
         assert_eq!(width, 58 + 12);
+    }
+
+    #[test]
+    fn highlight_is_a_rounded_translucent_rect_under_the_text() {
+        let area = Rect { left: 2, top: 4, right: 138, bottom: 44 };
+        assert_eq!(coverage(70, 24, area, 4), 255);
+        assert_eq!(coverage(2, 24, area, 4), 255);
+        assert_eq!(coverage(1, 24, area, 4), 0);
+        assert_eq!(coverage(70, 44, area, 4), 0);
+        assert_eq!(coverage(2, 4, area, 4), 0);
+        assert!((1..255).contains(&coverage(3, 5, area, 4)));
+        assert_eq!(highlight(false), ([255, 255, 255], 32));
+        assert_eq!(highlight(true), ([0, 0, 0], 20));
+        assert_eq!(pixel([255, 255, 255], 0, [255, 255, 255], 0), 1 << 24);
+        assert_eq!(pixel([255, 255, 255], 0, [255, 255, 255], 32), 0x2020_2020);
+        assert_eq!(pixel([239, 68, 68], 255, [255, 255, 255], 32), 0xFFEF_4444);
+        assert_eq!(pixel([0, 0, 0], 128, [255, 255, 255], 32), (143 << 24) | 0x000F_0F0F);
     }
 
     #[test]
