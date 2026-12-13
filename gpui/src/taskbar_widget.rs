@@ -64,9 +64,9 @@ impl TaskbarSize {
 
     fn digits(self) -> u32 {
         match self {
-            Self::Small => 7,
+            Self::Small => 10,
             Self::Medium => 14,
-            Self::Large => 21,
+            Self::Large => 18,
         }
     }
 }
@@ -861,7 +861,7 @@ mod tests {
 
     #[test]
     fn size_sets_content_dpi_and_digit_height() {
-        let cases = [(TaskbarSize::Small, 48, 72, 7, 11), (TaskbarSize::Medium, 96, 144, 14, 21), (TaskbarSize::Large, 144, 216, 21, 32)];
+        let cases = [(TaskbarSize::Small, 68, 102, 10, 15), (TaskbarSize::Medium, 96, 144, 14, 21), (TaskbarSize::Large, 123, 185, 18, 27)];
         for (size, at96, at144, digits96, digits144) in cases {
             assert_eq!(content_dpi(96, size), at96);
             assert_eq!(content_dpi(144, size), at144);
