@@ -852,11 +852,8 @@ fn choose_tray_battery(
     with_battery(open).or_else(|| tiles.iter().position(|(_, connected, has_battery)| *connected && *has_battery))
 }
 
-fn tray_battery_order(tiles: &[(&str, bool, bool)], first: Option<usize>) -> Vec<usize> {
-    first
-        .into_iter()
-        .chain((0..tiles.len()).filter(|&i| tiles[i].1 && tiles[i].2 && Some(i) != first))
-        .collect()
+fn tray_battery_order(tiles: &[(&str, bool, bool)]) -> Vec<usize> {
+    (0..tiles.len()).filter(|&i| tiles[i].1 && tiles[i].2).collect()
 }
 
 impl AppView {
@@ -875,15 +872,8 @@ impl AppView {
                 _ => (t.key.as_str(), false, false),
             })
             .collect();
-        let mice: Vec<(&str, bool, bool)> = all
-            .iter()
-            .zip(&self.devices.tiles)
-            .map(|(&(key, connected, battery), t)| if t.keyboard { (key, false, false) } else { (key, connected, battery) })
-            .collect();
-        let active = crate::active_mouse::last_key();
-        let chosen = choose_tray_battery(&mice, active.as_deref(), self.devices.open.as_deref(), crate::active_mouse::SUPPORTED);
         let light_taskbar = crate::tray::light_taskbar();
-        let statuses = tray_battery_order(&all, chosen)
+        let statuses = tray_battery_order(&all)
             .into_iter()
             .filter_map(|i| {
                 let tile = &self.devices.tiles[i];
@@ -1521,12 +1511,10 @@ mod tests {
     }
 
     #[test]
-    fn tray_shows_the_chosen_device_first_then_the_rest_in_tile_order() {
+    fn tray_shows_every_connected_battery_device_in_tile_order() {
         let tiles = [("slx", true, true), ("wired", true, false), ("kb", true, true), ("gone", false, false), ("ulx", true, true)];
-        assert_eq!(tray_battery_order(&tiles, Some(4)), [4, 0, 2]);
-        assert_eq!(tray_battery_order(&tiles, Some(0)), [0, 2, 4]);
-        assert_eq!(tray_battery_order(&tiles, None), [0, 2, 4]);
-        assert!(tray_battery_order(&[("wired", true, false)], None).is_empty());
+        assert_eq!(tray_battery_order(&tiles), [0, 2, 4]);
+        assert!(tray_battery_order(&[("wired", true, false)]).is_empty());
     }
 
     #[test]
