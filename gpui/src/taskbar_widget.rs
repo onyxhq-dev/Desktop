@@ -97,6 +97,10 @@ fn text_rgb(low: bool, light: bool) -> [u8; 3] {
     }
 }
 
+fn content_dpi(dpi: u32) -> u32 {
+    dpi * 3 / 2
+}
+
 fn scaled(value: i32, dpi: u32) -> i32 {
     (value * dpi as i32 + 48) / 96
 }
@@ -635,10 +639,11 @@ mod imp {
         let light = crate::tray::light_taskbar();
         let screen = GetDC(null_mut());
         let dc = CreateCompatibleDC(screen);
-        let marks = [mark(false, dpi), mark(true, dpi)];
-        let bolt = bolt(dpi);
-        let scale = digit_scale(dpi);
-        let (slots, width) = layout(&widths(readings, &marks, &bolt, scale), dpi);
+        let size = content_dpi(dpi);
+        let marks = [mark(false, size), mark(true, size)];
+        let bolt = bolt(size);
+        let scale = digit_scale(size);
+        let (slots, width) = layout(&widths(readings, &marks, &bolt, scale), size);
         let placed = place(bar, buttons, notify, monitor, width);
         let mut shown = false;
         if let Some(at) = placed {
@@ -778,6 +783,8 @@ mod tests {
             assert_eq!(percent_width(percent, 1), width, "{percent}");
             assert_eq!(percent_width(percent, 2), 2 * width, "{percent}");
         }
+        assert_eq!(digit_scale(content_dpi(96)), 3);
+        assert_eq!(content_dpi(120), 180);
         assert_eq!(digit_scale(96), 2);
         assert_eq!(digit_scale(144), 3);
         assert_eq!(digit_scale(192), 4);
