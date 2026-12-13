@@ -19,11 +19,63 @@ struct Rect {
     bottom: i32,
 }
 
-pub fn show(statuses: &[(String, BatteryStatus)]) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TaskbarSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl TaskbarSize {
+    pub const ALL: [Self; 3] = [Self::Small, Self::Medium, Self::Large];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Medium => "medium",
+            Self::Large => "large",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "small" => Self::Small,
+            "large" => Self::Large,
+            _ => Self::Medium,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Small => "Small",
+            Self::Medium => "Medium",
+            Self::Large => "Large",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Small => "Compact digits",
+            Self::Medium => "Default",
+            Self::Large => "Bigger digits",
+        }
+    }
+
+    fn digits(self) -> u32 {
+        match self {
+            Self::Small => 8,
+            Self::Medium => 14,
+            Self::Large => 18,
+        }
+    }
+}
+
+pub fn show(statuses: &[(String, BatteryStatus)], size: TaskbarSize) {
     #[cfg(windows)]
-    imp::set(readings(statuses));
+    imp::set(readings(statuses), size);
     #[cfg(not(windows))]
-    let _ = statuses;
+    let _ = (statuses, size);
 }
 
 fn readings(statuses: &[(String, BatteryStatus)]) -> Vec<Reading> {
@@ -54,28 +106,29 @@ fn glyphs(percent: u8) -> Vec<(i32, &'static [u8; 7])> {
     glyphs
 }
 
-fn digit_scale(dpi: u32) -> i32 {
-    scaled(2, dpi).max(1)
+fn digit_height(dpi: u32) -> i32 {
+    scaled(14, dpi).max(7)
 }
 
-fn percent_width(percent: u8, scale: i32) -> i32 {
+fn percent_width(percent: u8, height: i32) -> i32 {
     let glyphs = glyphs(percent);
-    (glyphs.iter().map(|g| g.0).sum::<i32>() + glyphs.len() as i32 - 1) * scale
+    ((glyphs.iter().map(|g| g.0).sum::<i32>() + glyphs.len() as i32 - 1) * height + 3) / 7
 }
 
-fn percent_mark(percent: u8, scale: i32) -> Mark {
-    let (width, height) = (percent_width(percent, scale), 7 * scale);
-    let mut cells = vec![(0, 0); (width * height) as usize];
-    let mut left = 0;
-    for (w, rows) in glyphs(percent) {
-        for (i, cell) in cells.iter_mut().enumerate() {
-            let (x, y) = (i as i32 % width - left, i as i32 / width);
-            if (0..w * scale).contains(&x) && rows[(y / scale) as usize] >> (w - 1 - x / scale) & 1 != 0 {
-                cell.0 = 255;
-            }
-        }
-        left += (w + 1) * scale;
-    }
+fn percent_mark(percent: u8, height: i32) -> Mark {
+    let columns: Vec<Option<(&[u8; 7], i32)>> = glyphs(percent)
+        .into_iter()
+        .enumerate()
+        .flat_map(|(i, (w, rows))| (i > 0).then_some(None).into_iter().chain((0..w).map(move |c| Some((rows, w - 1 - c)))))
+        .collect();
+    let width = percent_width(percent, height);
+    let unit = |p: i32| ((2 * p + 1) * 7 / (2 * height)) as usize;
+    let cells = (0..width * height)
+        .map(|i| {
+            let lit = columns.get(unit(i % width)).copied().flatten().is_some_and(|(rows, bit)| rows[unit(i / width)] >> bit & 1 != 0);
+            (if lit { 255 } else { 0 }, 0)
+        })
+        .collect();
     Mark { width, height, cells }
 }
 
@@ -97,8 +150,8 @@ fn text_rgb(low: bool, light: bool) -> [u8; 3] {
     }
 }
 
-fn content_dpi(dpi: u32) -> u32 {
-    dpi * 3 / 2
+fn content_dpi(dpi: u32, size: TaskbarSize) -> u32 {
+    dpi * size.digits() / 14
 }
 
 fn scaled(value: i32, dpi: u32) -> i32 {
@@ -250,15 +303,15 @@ fn layout(widths: &[(i32, i32, i32)], dpi: u32) -> (Vec<[i32; 4]>, i32) {
     (slots, x - between + pad)
 }
 
-fn widths(readings: &[Reading], marks: &[Mark; 2], bolt: &Mark, scale: i32) -> Vec<(i32, i32, i32)> {
+fn widths(readings: &[Reading], marks: &[Mark; 2], bolt: &Mark, digits: i32) -> Vec<(i32, i32, i32)> {
     readings
         .iter()
-        .map(|r| (marks[r.keyboard as usize].width, percent_width(r.percent, scale), if r.charging { bolt.width } else { 0 }))
+        .map(|r| (marks[r.keyboard as usize].width, percent_width(r.percent, digits), if r.charging { bolt.width } else { 0 }))
         .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint(readings: &[Reading], slots: &[[i32; 4]], marks: &[Mark; 2], bolt: &Mark, scale: i32, width: i32, height: i32, light: bool) -> (Vec<(u8, u8)>, Vec<[u8; 3]>) {
+fn paint(readings: &[Reading], slots: &[[i32; 4]], marks: &[Mark; 2], bolt: &Mark, digits: i32, width: i32, height: i32, light: bool) -> (Vec<(u8, u8)>, Vec<[u8; 3]>) {
     let mut layer = vec![(0u8, 0u8); (width * height) as usize];
     let mut stamp = |m: &Mark, left: i32, top: i32| {
         for (j, &cell) in m.cells.iter().enumerate() {
@@ -274,11 +327,11 @@ fn paint(readings: &[Reading], slots: &[[i32; 4]], marks: &[Mark; 2], bolt: &Mar
         let m = &marks[r.keyboard as usize];
         let top = (height - m.height) / 2;
         stamp(m, slot[0], top);
-        let digits = percent_mark(r.percent, scale);
-        let top = top + (m.height - digits.height).div_euclid(2);
-        stamp(&digits, slot[1], top);
+        let text = percent_mark(r.percent, digits);
+        let top = top + (m.height - text.height).div_euclid(2);
+        stamp(&text, slot[1], top);
         if r.charging {
-            stamp(bolt, slot[2], top + (digits.height - bolt.height).div_euclid(2));
+            stamp(bolt, slot[2], top + (text.height - bolt.height).div_euclid(2));
         }
         if r.low {
             row[span(slot[1], slot[2])].fill(text_rgb(true, light));
@@ -305,7 +358,7 @@ fn covers(window: Rect, monitor: Rect) -> bool {
 
 #[cfg(windows)]
 mod imp {
-    use super::{content_dpi, coverage, covers, digit_scale, highlight, highlight_rect, layout, mark, over, paint, pixel, place, scaled, tooltip, widths, Mark, Reading, Rect, GREEN};
+    use super::{content_dpi, coverage, covers, digit_height, highlight, highlight_rect, layout, mark, over, paint, pixel, place, scaled, tooltip, widths, Mark, Reading, Rect, TaskbarSize, GREEN};
     use std::cell::Cell;
     use std::ptr::{null, null_mut};
     use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -320,20 +373,23 @@ mod imp {
 
     struct Shared {
         readings: Vec<Reading>,
+        size: TaskbarSize,
         hwnd: usize,
         running: bool,
     }
 
-    static SHARED: Mutex<Shared> = Mutex::new(Shared { readings: Vec::new(), hwnd: 0, running: false });
+    static SHARED: Mutex<Shared> = Mutex::new(Shared { readings: Vec::new(), size: TaskbarSize::Medium, hwnd: 0, running: false });
     const WM_REFRESH: u32 = WM_APP + 1;
     const TICK: usize = 1;
+
+    type Key = (Vec<Reading>, TaskbarSize, [Rect; 4], u32, bool);
 
     thread_local! {
         static WINDOW: Cell<usize> = const { Cell::new(0) };
         static TIP: Cell<usize> = const { Cell::new(0) };
         static TOOL: Cell<bool> = const { Cell::new(false) };
         static HOVER: Cell<bool> = const { Cell::new(false) };
-        static LAST: std::cell::RefCell<Option<(Vec<Reading>, [Rect; 4], u32, bool)>> = const { std::cell::RefCell::new(None) };
+        static LAST: std::cell::RefCell<Option<Key>> = const { std::cell::RefCell::new(None) };
     }
 
     fn lock() -> MutexGuard<'static, Shared> {
@@ -344,12 +400,13 @@ mod imp {
         text.encode_utf16().chain(Some(0)).collect()
     }
 
-    pub fn set(readings: Vec<Reading>) {
+    pub fn set(readings: Vec<Reading>, size: TaskbarSize) {
         let mut shared = lock();
-        if shared.readings == readings {
+        if shared.readings == readings && shared.size == size {
             return;
         }
         shared.readings = readings;
+        shared.size = size;
         if shared.hwnd != 0 {
             unsafe { PostMessageW(shared.hwnd as HWND, WM_REFRESH, 0, 0) };
         } else if !shared.running && !shared.readings.is_empty() {
@@ -488,27 +545,27 @@ mod imp {
     }
 
     unsafe fn tick(hwnd: HWND, force: bool) {
-        let readings = {
+        let current = {
             let mut shared = lock();
             if shared.readings.is_empty() {
                 shared.hwnd = 0;
                 shared.running = false;
                 None
             } else {
-                Some(shared.readings.clone())
+                Some((shared.readings.clone(), shared.size))
             }
         };
-        let Some(readings) = readings else {
+        let Some((readings, size)) = current else {
             DestroyWindow(hwnd);
             return;
         };
         let key = geometry().map(|(taskbar, bar, buttons, notify, monitor)| {
-            (readings.clone(), [bar, buttons, notify, monitor], GetDpiForWindow(taskbar), crate::tray::light_taskbar())
+            (readings.clone(), size, [bar, buttons, notify, monitor], GetDpiForWindow(taskbar), crate::tray::light_taskbar())
         });
         if !force && key.is_some() && LAST.with(|last| *last.borrow() == key) {
             return;
         }
-        let shown = draw(hwnd, &readings);
+        let shown = draw(hwnd, &readings, size);
         if !shown {
             ShowWindow(hwnd, SW_HIDE);
         }
@@ -633,17 +690,17 @@ mod imp {
         }
     }
 
-    unsafe fn draw(hwnd: HWND, readings: &[Reading]) -> bool {
+    unsafe fn draw(hwnd: HWND, readings: &[Reading], size: TaskbarSize) -> bool {
         let Some((taskbar, bar, buttons, notify, monitor)) = geometry() else { return false };
         let dpi = GetDpiForWindow(taskbar).max(96);
         let light = crate::tray::light_taskbar();
         let screen = GetDC(null_mut());
         let dc = CreateCompatibleDC(screen);
-        let size = content_dpi(dpi);
+        let size = content_dpi(dpi, size);
         let marks = [mark(false, size), mark(true, size)];
         let bolt = bolt(size);
-        let scale = digit_scale(size);
-        let (slots, width) = layout(&widths(readings, &marks, &bolt, scale), size);
+        let digits = digit_height(size);
+        let (slots, width) = layout(&widths(readings, &marks, &bolt, digits), size);
         let placed = place(bar, buttons, notify, monitor, width);
         let mut shown = false;
         if let Some(at) = placed {
@@ -659,7 +716,7 @@ mod imp {
             if !bitmap.is_null() && !bits.is_null() {
                 let old_bitmap = SelectObject(dc, bitmap as HGDIOBJ);
                 let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (width * height) as usize);
-                let (layer, row) = paint(readings, &slots, &marks, &bolt, scale, width, height, light);
+                let (layer, row) = paint(readings, &slots, &marks, &bolt, digits, width, height, light);
                 let (shade, strength) = highlight(light);
                 let area = highlight_rect(width, height, dpi);
                 let hover = HOVER.with(Cell::get);
@@ -780,19 +837,54 @@ mod tests {
     fn percent_width_counts_glyphs_and_scaled_gaps() {
         let cases = [(1, 11), (9, 11), (10, 17), (42, 17), (99, 17), (100, 19)];
         for (percent, width) in cases {
-            assert_eq!(percent_width(percent, 1), width, "{percent}");
-            assert_eq!(percent_width(percent, 2), 2 * width, "{percent}");
+            assert_eq!(percent_width(percent, 7), width, "{percent}");
+            assert_eq!(percent_width(percent, 14), 2 * width, "{percent}");
         }
-        assert_eq!(digit_scale(content_dpi(96)), 3);
-        assert_eq!(content_dpi(120), 180);
-        assert_eq!(digit_scale(96), 2);
-        assert_eq!(digit_scale(144), 3);
-        assert_eq!(digit_scale(192), 4);
+        assert_eq!(digit_height(96), 14);
+        assert_eq!(digit_height(144), 21);
+        assert_eq!(digit_height(192), 28);
+    }
+
+    #[test]
+    fn size_parses_round_trips_and_defaults_to_medium() {
+        assert_eq!(TaskbarSize::default(), TaskbarSize::Medium);
+        for size in TaskbarSize::ALL {
+            assert_eq!(TaskbarSize::parse(size.as_str()), size);
+        }
+        assert_eq!(TaskbarSize::parse(""), TaskbarSize::Medium);
+        assert_eq!(TaskbarSize::parse("huge"), TaskbarSize::Medium);
+    }
+
+    #[test]
+    fn size_sets_content_dpi_and_digit_height() {
+        let cases = [(TaskbarSize::Small, 54, 82, 8, 12), (TaskbarSize::Medium, 96, 144, 14, 21), (TaskbarSize::Large, 123, 185, 18, 27)];
+        for (size, at96, at144, digits96, digits144) in cases {
+            assert_eq!(content_dpi(96, size), at96);
+            assert_eq!(content_dpi(144, size), at144);
+            assert_eq!(digit_height(content_dpi(96, size)), digits96);
+            assert_eq!(digit_height(content_dpi(144, size)), digits144);
+            assert_eq!(percent_mark(42, digits96).height, digits96);
+        }
+    }
+
+    #[test]
+    fn small_marks_are_not_empty() {
+        let dpi = content_dpi(96, TaskbarSize::Small);
+        for keyboard in [false, true] {
+            let m = mark(keyboard, dpi);
+            assert!(m.width > 0 && m.height > 0);
+            assert!(m.cells.iter().any(|c| c.0 >= 128) && m.cells.iter().any(|c| c.1 >= 128));
+        }
+        #[cfg(windows)]
+        {
+            let bolt = imp::bolt(dpi);
+            assert!(bolt.width > 0 && bolt.height > 0 && bolt.cells.iter().any(|c| c.0 > 0));
+        }
     }
 
     #[test]
     fn percent_is_drawn_from_the_pixel_font() {
-        let m = percent_mark(42, 1);
+        let m = percent_mark(42, 7);
         assert_eq!((m.width, m.height), (17, 7));
         let glyphs = [crate::tray::DIGITS_5X7[4], crate::tray::DIGITS_5X7[2], PERCENT_SIGN];
         for y in 0..7 {
@@ -801,16 +893,26 @@ mod tests {
                 assert_eq!(at(&m, x, y).0, if on { 255 } else { 0 }, "{x},{y}");
             }
         }
-        let doubled = percent_mark(42, 2);
+        let doubled = percent_mark(42, 14);
         assert_eq!((doubled.width, doubled.height), (34, 14));
         for (i, &(t, _)) in doubled.cells.iter().enumerate() {
             let (x, y) = (i as i32 % 34, i as i32 / 34);
             assert_eq!(t, at(&m, x / 2, y / 2).0);
         }
-        let hundred = percent_mark(100, 1);
+        let hundred = percent_mark(100, 7);
         assert_eq!(at(&hundred, 1, 0).0, 255);
         assert_eq!(at(&hundred, 0, 0).0, 0);
         assert!((0..7).all(|y| at(&hundred, 3, y).0 == 0));
+        for height in [8, 18] {
+            let m = percent_mark(42, height);
+            assert_eq!((m.width, m.height), ((17 * height + 3) / 7, height));
+            for y in 0..height {
+                for x in 0..m.width {
+                    let (u, v) = ((2 * x + 1) * 7 / (2 * height), (2 * y + 1) * 7 / (2 * height));
+                    assert_eq!(at(&m, x, y).0, at(&percent_mark(42, 7), u, v).0, "{height} {x},{y}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -827,9 +929,9 @@ mod tests {
         let marks = [mark(false, 96), mark(true, 96)];
         let bolt = Mark { width: 0, height: 0, cells: Vec::new() };
         let rs = readings(&[status(42, false, false), status(10, false, true)]);
-        let (slots, width) = layout(&widths(&rs, &marks, &bolt, 2), 96);
+        let (slots, width) = layout(&widths(&rs, &marks, &bolt, 14), 96);
         assert_eq!(slots[0][2] - slots[0][1], 34);
-        let (layer, row) = paint(&rs, &slots, &marks, &bolt, 2, width, 48, false);
+        let (layer, row) = paint(&rs, &slots, &marks, &bolt, 14, width, 48, false);
         let lit: Vec<i32> = (0..48).filter(|y| (slots[0][1]..slots[0][2]).any(|x| layer[(y * width + x) as usize].0 == 255)).collect();
         assert_eq!((lit[0], lit.len()), (16, 14));
         assert_eq!(row[slots[0][1] as usize], text_rgb(false, false));
@@ -923,11 +1025,11 @@ mod tests {
             for dpi in [96, 144, 192] {
                 let marks = [mark(false, dpi), mark(true, dpi)];
                 let bolt = imp::bolt(dpi);
-                let scale = digit_scale(dpi);
+                let digits = digit_height(dpi);
                 let rs = readings(&[status(34, false, false), status(42, false, true), status(10, false, false), status(100, true, true)]);
-                let (slots, width) = layout(&widths(&rs, &marks, &bolt, scale), dpi);
+                let (slots, width) = layout(&widths(&rs, &marks, &bolt, digits), dpi);
                 let height = scaled(48, dpi);
-                let (layer, row) = paint(&rs, &slots, &marks, &bolt, scale, width, height, light);
+                let (layer, row) = paint(&rs, &slots, &marks, &bolt, digits, width, height, light);
                 let back = if light { [238, 238, 238] } else { [32, 32, 32] };
                 let px: Vec<[u8; 3]> = layer
                     .iter()

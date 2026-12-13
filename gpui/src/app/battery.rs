@@ -861,7 +861,7 @@ impl AppView {
     pub fn refresh_tray_battery(&self) {
         if !self.settings.tray_battery_enabled && !self.settings.taskbar_battery {
             crate::tray::set_battery(Vec::new());
-            crate::taskbar_widget::show(&[]);
+            crate::taskbar_widget::show(&[], self.settings.taskbar_battery_size);
             return;
         }
         let all: Vec<(&str, bool, bool)> = self
@@ -902,7 +902,7 @@ impl AppView {
                 ))
             })
             .collect();
-        crate::taskbar_widget::show(if self.settings.taskbar_battery { &statuses } else { &[] });
+        crate::taskbar_widget::show(if self.settings.taskbar_battery { &statuses } else { &[] }, self.settings.taskbar_battery_size);
         crate::tray::set_battery(if self.settings.tray_battery_enabled { statuses } else { Vec::new() });
     }
 

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::native_window::OverlayCorner;
 use crate::theme::ThemeChoice;
+use crate::taskbar_widget::TaskbarSize;
 use crate::tray::TrayBatteryTheme;
 
 const SETTINGS_FILE: &str = "settings.json";
@@ -145,6 +146,8 @@ struct StoredSettings {
     tray_pinned: bool,
     #[serde(default)]
     taskbar_battery: bool,
+    #[serde(default = "default_taskbar_battery_size")]
+    taskbar_battery_size: String,
     /// Show an on-screen warning when a wireless mouse drops below the threshold.
     #[serde(default = "default_true")]
     low_battery_alert: bool,
@@ -164,6 +167,9 @@ struct StoredSettings {
 
 fn default_tray_battery_theme() -> String {
     TrayBatteryTheme::default().as_str().to_string()
+}
+fn default_taskbar_battery_size() -> String {
+    TaskbarSize::default().as_str().to_string()
 }
 fn default_low_battery_threshold() -> u8 {
     20
@@ -225,6 +231,7 @@ impl Default for StoredSettings {
             tray_battery_theme: default_tray_battery_theme(),
             tray_pinned: false,
             taskbar_battery: false,
+            taskbar_battery_size: default_taskbar_battery_size(),
             low_battery_alert: true,
             full_charge_alert: true,
             low_battery_threshold: default_low_battery_threshold(),
@@ -280,6 +287,7 @@ pub struct Settings {
     pub tray_battery_theme: TrayBatteryTheme,
     pub tray_pinned: bool,
     pub taskbar_battery: bool,
+    pub taskbar_battery_size: TaskbarSize,
     pub low_battery_alert: bool,
     pub full_charge_alert: bool,
     pub low_battery_threshold: u8,
@@ -376,6 +384,7 @@ impl Settings {
             tray_battery_theme: TrayBatteryTheme::parse(&stored.tray_battery_theme),
             tray_pinned: stored.tray_pinned,
             taskbar_battery: stored.taskbar_battery,
+            taskbar_battery_size: TaskbarSize::parse(&stored.taskbar_battery_size),
             low_battery_alert: stored.low_battery_alert,
             full_charge_alert: stored.full_charge_alert,
             low_battery_threshold: stored.low_battery_threshold.clamp(5, 50),
@@ -427,6 +436,7 @@ impl Settings {
             tray_battery_theme: self.tray_battery_theme.as_str().to_string(),
             tray_pinned: self.tray_pinned,
             taskbar_battery: self.taskbar_battery,
+            taskbar_battery_size: self.taskbar_battery_size.as_str().to_string(),
             low_battery_alert: self.low_battery_alert,
             full_charge_alert: self.full_charge_alert,
             low_battery_threshold: self.low_battery_threshold,
@@ -475,5 +485,17 @@ mod device_override_tests {
         let encoded = serde_json::to_string(&settings).expect("serialize settings");
         let decoded: StoredSettings = serde_json::from_str(&encoded).expect("deserialize settings");
         assert!(!decoded.rescue_hotkey);
+    }
+
+    #[test]
+    fn taskbar_battery_size_defaults_to_medium_and_round_trips() {
+        use crate::taskbar_widget::TaskbarSize;
+        let old: StoredSettings = serde_json::from_str("{}").expect("old settings load");
+        assert_eq!(TaskbarSize::parse(&old.taskbar_battery_size), TaskbarSize::Medium);
+        let mut settings = old;
+        settings.taskbar_battery_size = TaskbarSize::Small.as_str().into();
+        let encoded = serde_json::to_string(&settings).expect("serialize settings");
+        let decoded: StoredSettings = serde_json::from_str(&encoded).expect("deserialize settings");
+        assert_eq!(TaskbarSize::parse(&decoded.taskbar_battery_size), TaskbarSize::Small);
     }
 }

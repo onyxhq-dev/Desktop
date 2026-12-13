@@ -450,6 +450,48 @@ impl AppView {
                 self.settings.taskbar_battery,
                 cx,
             ));
+            if self.settings.taskbar_battery {
+                let selected = crate::taskbar_widget::TaskbarSize::ALL
+                    .iter()
+                    .position(|s| *s == self.settings.taskbar_battery_size);
+                let sizes = RadioGroup::horizontal("taskbar-battery-size")
+                    .children(crate::taskbar_widget::TaskbarSize::ALL.into_iter().map(|size| {
+                        let active = size == self.settings.taskbar_battery_size;
+                        Radio::new(size.as_str())
+                            .label(size.label())
+                            .flex_1()
+                            .min_w(rems(7.))
+                            .p_3()
+                            .border_1()
+                            .rounded(cx.theme().radius)
+                            .border_color(if active { cx.theme().primary } else { cx.theme().border })
+                            .when(active, |this| this.bg(Hsla { a: 0.12, ..cx.theme().primary }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(size.description()),
+                            )
+                    }))
+                    .selected_index(selected)
+                    .on_click(cx.listener(|this, index: &usize, _, cx| {
+                        if let Some(&size) = crate::taskbar_widget::TaskbarSize::ALL.get(*index) {
+                            this.settings.taskbar_battery_size = size;
+                            this.settings.save();
+                            this.refresh_tray_battery();
+                            cx.notify();
+                        }
+                    }));
+                card = card
+                    .child(settings_divider(cx))
+                    .child(settings_row(
+                        IconName::SlidersHorizontal,
+                        "Taskbar battery size",
+                        "How big the battery levels are drawn on the taskbar.",
+                        cx,
+                    ))
+                    .child(sizes);
+            }
             card = card.child(settings_divider(cx)).child(self.render_switch_row(
                 "tray-pin-switch",
                 IconName::Pin,
